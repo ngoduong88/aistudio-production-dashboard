@@ -1,24 +1,14 @@
 import React, { useState, useMemo } from 'react';
+import type { User as FirebaseUser } from 'firebase/auth';
 import { ProductionRecord, ProductionKPIs } from '../../types';
 import {
   TrendingUp,
-  TrendingDown,
   AlertTriangle,
-  CheckCircle2,
-  Clock,
-  Layers,
-  Cpu,
-  Box,
   BarChart3,
-  Activity,
-  Filter,
   Search,
   Sparkles,
-  Zap,
   ShieldCheck,
   AlertOctagon,
-  ArrowUpRight,
-  ArrowDownRight,
   RefreshCw,
   Lock,
   Unlock,
@@ -27,219 +17,50 @@ import {
   Grid,
   ListFilter,
   ChevronRight,
-  ArrowLeft
+  ArrowLeft,
+  CheckCircle2,
+  ShieldAlert,
+  Sliders,
 } from 'lucide-react';
+import { GoogleSignInButton } from '../GoogleSignInButton';
+import {
+  LiveModelYieldData,
+  SpreadsheetMetadata,
+} from '../../services/googleSheetsService';
+
+export type SyncStatus =
+  | 'needs_google_auth'
+  | 'needs_sheet_links'
+  | 'syncing'
+  | 'synced'
+  | 'access_denied'
+  | 'error';
 
 interface CelestialSmartFactoryDashboardProps {
   records: ProductionRecord[];
   kpis: ProductionKPIs;
   onOpenChat: (initialPrompt?: string) => void;
   selectedDateRange: string;
+  googleUser?: FirebaseUser | null;
+  googleAccessToken?: string | null;
+  onGoogleSignIn?: (
+    forceAccountSelect?: boolean
+  ) => Promise<{ user: FirebaseUser; accessToken: string } | null>;
+  liveModels: LiveModelYieldData[];
+  syncStatus: SyncStatus;
+  syncError: string | null;
+  workbookMeta: {
+    p26?: SpreadsheetMetadata;
+    p27?: SpreadsheetMetadata;
+  };
+  lastSyncedAt: string | null;
+  syncLatencyMs?: number | null;
+  hasLinkedSheets: boolean;
+  onSyncNow: () => Promise<void>;
+  isAdminUser?: boolean;
+  onOpenAdminTab?: () => void;
 }
 
-// Model Production Summary interface (supports 6+ models)
-export interface ModelProductionSummary {
-  model: string;
-  fullName: string;
-  project: 'P26' | 'P27';
-  stage: 'MP' | 'EVT' | 'DVT' | 'Pilot' | 'Sustaining';
-  sheetFile: string;
-  sheetName: string;
-  dailyYieldCell?: string;
-  cosmeticYield?: number;     // e.g. 99.83% (Cosmetic FPY)
-  cosmeticCell?: string;      // e.g. 'BW67' for 4CS4, 'BW69' for CGY4 & PKK4
-  functionYield?: number;     // e.g. 98.86% (Function FPY)
-  functionCell?: string;      // e.g. 'BW68' for 4CS4, 'BW70' for CGY4 & PKK4
-  cumYieldCell?: string;
-  dailyYield: number;       // e.g. 98.69% (Total FPY = Cosmetic * Function)
-  yieldCUM: number;         // Cumulative e.g. 98.85%
-  targetYield: number;      // e.g. 98.50%
-  inputQty: number;         // e.g. 4,850
-  planQty: number;          // e.g. 4,800
-  plusUnits: number;        // e.g. 4,786
-  minusUnits: number;       // e.g. 64
-  wipUnits: number;         // e.g. 28
-  wipAgingFresh: number;    // <24h
-  wipAgingTriage: number;   // 24-48h
-  wipAgingEscalated: number;// >48h
-  status: 'Optimal' | 'Warning' | 'Alert';
-  topDefect: string;
-  color: string;            // Accent color
-}
-
-// 6 Active Production Models Running Concurrently (P26 MP & P27 EVT)
-const MODELS_DATA: ModelProductionSummary[] = [
-  {
-    model: '4CS4',
-    fullName: '4CS4 (P26 MP)',
-    project: 'P26',
-    stage: 'MP',
-    sheetFile: 'P26 [INTERNAL] P26 MIL 0518',
-    sheetName: '4CS4',
-    dailyYieldCell: 'BW69',
-    cosmeticCell: 'BW67',
-    cosmeticYield: 99.83,
-    functionCell: 'BW68',
-    functionYield: 98.86,
-    cumYieldCell: 'BX69',
-    dailyYield: 98.69,       // Cell BW69: =PRODUCT(BW67:CB68) = 99.83% * 98.86% = 98.69%
-    yieldCUM: 98.85,
-    targetYield: 98.50,
-    inputQty: 4850,
-    planQty: 4800,
-    plusUnits: 4786,
-    minusUnits: 64,
-    wipUnits: 28,
-    wipAgingFresh: 18,
-    wipAgingTriage: 8,
-    wipAgingEscalated: 2,
-    status: 'Optimal',
-    topDefect: 'Cable Flam Flex torn (14 units)',
-    color: '#3b82f6',
-  },
-  {
-    model: 'CGY4',
-    fullName: 'CGY4 (P26 MP)',
-    project: 'P26',
-    stage: 'MP',
-    sheetFile: 'P26 [INTERNAL] P26 MIL 0518',
-    sheetName: 'CGY4',
-    dailyYieldCell: 'BW71',
-    cosmeticCell: 'BW69',
-    cosmeticYield: 99.88,
-    functionCell: 'BW70',
-    functionYield: 98.52,
-    cumYieldCell: 'BX71',
-    dailyYield: 98.40,       // Cell BW71 (Cosmetic BW69, Function BW70)
-    yieldCUM: 97.45,
-    targetYield: 98.50,
-    inputQty: 3200,
-    planQty: 3400,
-    plusUnits: 3149,
-    minusUnits: 51,
-    wipUnits: 46,
-    wipAgingFresh: 22,
-    wipAgingTriage: 16,
-    wipAgingEscalated: 8,
-    status: 'Warning',
-    topDefect: 'Prox_precal: TEST_TIMEOUT (24 units)',
-    color: '#f59e0b',
-  },
-  {
-    model: 'PKK4',
-    fullName: 'PKK4 (P26 MP)',
-    project: 'P26',
-    stage: 'MP',
-    sheetFile: 'P26 [INTERNAL] P26 MIL 0518',
-    sheetName: 'PKK4',
-    dailyYieldCell: 'BW71',
-    cosmeticCell: 'BW69',
-    cosmeticYield: 99.90,
-    functionCell: 'BW70',
-    functionYield: 98.60,
-    cumYieldCell: 'BX71',
-    dailyYield: 98.50,       // Cell BW71 (Cosmetic BW69, Function BW70)
-    yieldCUM: 98.12,
-    targetYield: 98.50,
-    inputQty: 2100,
-    planQty: 2000,
-    plusUnits: 2068,
-    minusUnits: 32,
-    wipUnits: 34,
-    wipAgingFresh: 16,
-    wipAgingTriage: 12,
-    wipAgingEscalated: 6,
-    status: 'Optimal',
-    topDefect: 'Foreign object (FOF) on PSA (18 units)',
-    color: '#a855f7',
-  },
-  {
-    model: 'WGO5',
-    fullName: 'WGO5 (P27 EVT)',
-    project: 'P27',
-    stage: 'EVT',
-    sheetFile: 'P27 EVT Tracking',
-    sheetName: 'PPT',
-    dailyYieldCell: 'V55',
-    cumYieldCell: 'L66',
-    dailyYield: 97.80,
-    yieldCUM: 97.20,
-    targetYield: 97.00,
-    inputQty: 850,
-    planQty: 800,
-    plusUnits: 831,
-    minusUnits: 19,
-    wipUnits: 18,
-    wipAgingFresh: 12,
-    wipAgingTriage: 4,
-    wipAgingEscalated: 2,
-    status: 'Optimal',
-    topDefect: 'EVT Solder Bridge U1402 (6 units)',
-    color: '#10b981',
-  },
-  {
-    model: 'ASK5',
-    fullName: 'ASK5 (P27 EVT)',
-    project: 'P27',
-    stage: 'EVT',
-    sheetFile: 'P27 EVT Tracking',
-    sheetName: 'PPT',
-    dailyYieldCell: 'V60',
-    cumYieldCell: 'L70',
-    dailyYield: 98.10,
-    yieldCUM: 97.85,
-    targetYield: 97.00,
-    inputQty: 650,
-    planQty: 600,
-    plusUnits: 638,
-    minusUnits: 12,
-    wipUnits: 10,
-    wipAgingFresh: 7,
-    wipAgingTriage: 3,
-    wipAgingEscalated: 0,
-    status: 'Optimal',
-    topDefect: 'RF Chamber Attenuation (4 units)',
-    color: '#ec4899',
-  },
-  {
-    model: 'KSH5',
-    fullName: 'KSH5 (P27 EVT)',
-    project: 'P27',
-    stage: 'EVT',
-    sheetFile: 'P27 EVT Tracking',
-    sheetName: 'PPT',
-    dailyYieldCell: 'V65',
-    cumYieldCell: 'L75',
-    dailyYield: 96.90,
-    yieldCUM: 96.50,
-    targetYield: 97.00,
-    inputQty: 500,
-    planQty: 500,
-    plusUnits: 485,
-    minusUnits: 15,
-    wipUnits: 14,
-    wipAgingFresh: 9,
-    wipAgingTriage: 4,
-    wipAgingEscalated: 1,
-    status: 'Warning',
-    topDefect: 'Sensor Gasket Pressure Leak (5 units)',
-    color: '#06b6d4',
-  },
-];
-
-// Historical Run Chart Data (8/1 to 8/8)
-const YIELD_TREND_DAYS = [
-  { date: '8/1', yield4CS4: 98.4, yieldCGY4: 95.8, yieldPKK4: 97.1, yieldWGO5: 96.8, target: 98.5, plus: 1680, minus: 52 },
-  { date: '8/2', yield4CS4: 98.8, yieldCGY4: 96.2, yieldPKK4: 97.4, yieldWGO5: 97.0, target: 98.5, plus: 1720, minus: 44 },
-  { date: '8/3', yield4CS4: 99.0, yieldCGY4: 96.0, yieldPKK4: 97.0, yieldWGO5: 97.2, target: 98.5, plus: 1750, minus: 38 },
-  { date: '8/4', yield4CS4: 99.1, yieldCGY4: 95.4, yieldPKK4: 97.5, yieldWGO5: 96.9, target: 98.5, plus: 1690, minus: 62 },
-  { date: '8/5', yield4CS4: 98.9, yieldCGY4: 96.8, yieldPKK4: 97.8, yieldWGO5: 97.4, target: 98.5, plus: 1740, minus: 41 },
-  { date: '8/6', yield4CS4: 99.3, yieldCGY4: 97.6, yieldPKK4: 98.2, yieldWGO5: 97.6, target: 98.5, plus: 1810, minus: 29 },
-  { date: '8/7', yield4CS4: 99.2, yieldCGY4: 98.1, yieldPKK4: 98.0, yieldWGO5: 97.7, target: 98.5, plus: 1790, minus: 34 },
-  { date: '8/8', yield4CS4: 98.69, yieldCGY4: 98.4, yieldPKK4: 98.5, yieldWGO5: 97.8, target: 98.5, plus: 1850, minus: 26 },
-];
-
-// Top Defect Pareto Dataset
 interface DefectItem {
   id: string;
   code: string;
@@ -259,7 +80,6 @@ const TOP_DEFECTS: DefectItem[] = [
   { id: 'def-6', code: 'Reboot then Retest Pass (NTF)', count: 32, pct: 8.6, category: 'Test', station: 'Multiple', primaryDRI: 'Martin' },
 ];
 
-// Bonepile Inventory Records
 interface BonepileRecord {
   dsn: string;
   model: string;
@@ -288,39 +108,94 @@ const BONEPILE_DATA: BonepileRecord[] = [
 ];
 
 export const CelestialSmartFactoryDashboard: React.FC<CelestialSmartFactoryDashboardProps> = ({
-  records,
-  kpis,
   onOpenChat,
+  googleUser = null,
+  googleAccessToken = null,
+  onGoogleSignIn,
+  liveModels,
+  syncStatus,
+  syncError,
+  workbookMeta,
+  lastSyncedAt,
+  syncLatencyMs = null,
+  hasLinkedSheets,
+  onSyncNow,
+  isAdminUser = false,
+  onOpenAdminTab,
 }) => {
-  // View mode state: 'byModel' vs 'byCategory'
   const [viewMode, setViewMode] = useState<'byModel' | 'byCategory'>('byModel');
   const [selectedModel, setSelectedModel] = useState<string>('ALL');
   const [selectedShift, setSelectedShift] = useState<'ALL' | 'Day' | 'Night'>('ALL');
-  const [selectedBonepileStatus, setSelectedBonepileStatus] = useState<string>('ALL');
   const [bonepileSearch, setBonepileSearch] = useState('');
-  const [hoveredTrendDay, setHoveredTrendDay] = useState<typeof YIELD_TREND_DAYS[0] | null>(null);
+  const [authLoading, setAuthLoading] = useState(false);
+  const [localAuthError, setLocalAuthError] = useState<string | null>(null);
 
-  // Aggregated totals across all 6 models
+  const handleTriggerGoogleSignIn = async (forceAccountSelect = false) => {
+    if (!onGoogleSignIn) return;
+    setAuthLoading(true);
+    setLocalAuthError(null);
+    try {
+      await onGoogleSignIn(forceAccountSelect);
+    } catch (err: any) {
+      const code = err?.code || '';
+      if (code === 'auth/popup-closed-by-user') {
+        setLocalAuthError('Sign-in popup was closed before completing authorization.');
+      } else {
+        setLocalAuthError(err?.message || 'Google sign-in failed.');
+      }
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const hasLiveAuthorizedData = useMemo(
+    () => Boolean(googleAccessToken) && liveModels.some((m) => m.status !== 'Locked'),
+    [googleAccessToken, liveModels]
+  );
+
+  // Aggregated fleet stats computed strictly from live unlocked models
   const totalFleetStats = useMemo(() => {
+    let yieldSum = 0;
+    let yieldCount = 0;
     let input = 0;
     let plus = 0;
     let minus = 0;
     let wip = 0;
-    MODELS_DATA.forEach((m) => {
-      input += m.inputQty;
-      plus += m.plusUnits;
-      minus += m.minusUnits;
-      wip += m.wipUnits;
-    });
-    const yieldAvg = input > 0 ? Number(((plus / input) * 100).toFixed(2)) : 98.42;
-    return { input, plus, minus, wip, yieldAvg };
-  }, []);
+    let hasInputData = false;
+    let hasWipData = false;
 
-  // Filtered Bonepile records
+    liveModels.forEach((m) => {
+      if (m.status === 'Locked') return;
+      if (m.dailyYield !== null) {
+        yieldSum += m.dailyYield;
+        yieldCount += 1;
+      }
+      if (m.inputQty !== null) {
+        input += m.inputQty;
+        hasInputData = true;
+      }
+      if (m.plusUnits !== null) plus += m.plusUnits;
+      if (m.minusUnits !== null) minus += m.minusUnits;
+      if (m.wipUnits !== null) {
+        wip += m.wipUnits;
+        hasWipData = true;
+      }
+    });
+
+    const yieldAvg = yieldCount > 0 ? Number((yieldSum / yieldCount).toFixed(2)) : null;
+    return {
+      yieldAvg,
+      unlockedCount: liveModels.filter((m) => m.status !== 'Locked').length,
+      input: hasInputData ? input : null,
+      plus: hasInputData ? plus : null,
+      minus: hasInputData ? minus : null,
+      wip: hasWipData ? wip : null,
+    };
+  }, [liveModels]);
+
   const filteredBonepile = useMemo(() => {
     return BONEPILE_DATA.filter((item) => {
       if (selectedModel !== 'ALL' && item.model !== selectedModel) return false;
-      if (selectedBonepileStatus !== 'ALL' && item.status !== selectedBonepileStatus) return false;
       if (bonepileSearch.trim()) {
         const q = bonepileSearch.toLowerCase();
         return (
@@ -332,33 +207,54 @@ export const CelestialSmartFactoryDashboard: React.FC<CelestialSmartFactoryDashb
       }
       return true;
     });
-  }, [selectedModel, selectedBonepileStatus, bonepileSearch]);
+  }, [selectedModel, bonepileSearch]);
 
-  // Selected single model details (when zooming into 1 model)
-  const singleModelData = useMemo(() => {
-    return MODELS_DATA.find((m) => m.model === selectedModel) || null;
-  }, [selectedModel]);
+  const singleModelData = useMemo(
+    () => liveModels.find((m) => m.model === selectedModel) || null,
+    [liveModels, selectedModel]
+  );
+
+  const displayedError = localAuthError || syncError;
 
   return (
     <div className="space-y-4">
       {/* ========================================================================= */}
-      {/* 1. ULTRA-COMPACT TOOLBAR (Single line, maximum vertical space saved)      */}
+      {/* 1. COMPACT TOOLBAR + GOOGLE SHEETS STATUS                                 */}
       {/* ========================================================================= */}
-      <div className="bg-[#181a24] border border-slate-700/60 rounded-xl px-3 sm:px-4 py-2 shadow-md flex flex-col md:flex-row md:items-center justify-between gap-2.5">
-        {/* Left: Compact Title with Live Indicator */}
-        <div className="flex items-center gap-2.5 shrink-0">
-          <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse shadow-sm shadow-emerald-400" />
+      <div className="bg-[#181a24] border border-slate-700/60 rounded-xl px-3 sm:px-4 py-2.5 shadow-md flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <span
+            className={`w-2.5 h-2.5 rounded-full ${
+              hasLiveAuthorizedData
+                ? 'bg-emerald-400 animate-pulse shadow-sm shadow-emerald-400'
+                : syncStatus === 'access_denied'
+                ? 'bg-rose-500'
+                : 'bg-amber-400'
+            }`}
+          />
           <h2 className="text-xs sm:text-sm font-extrabold text-white tracking-tight flex items-center gap-2">
             <span>FIH Operations Intelligence</span>
-            <span className="font-mono text-[9px] uppercase px-1.5 py-0.2 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 font-bold">
-              6 Models
-            </span>
+            {hasLiveAuthorizedData ? (
+              <span className="font-mono text-[9.5px] uppercase px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 font-bold">
+                Live Google Sheets · {totalFleetStats.unlockedCount}/{liveModels.length} Models
+              </span>
+            ) : (
+              <span className="font-mono text-[9.5px] uppercase px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30 font-bold flex items-center gap-1">
+                <Lock className="w-2.5 h-2.5" />
+                <span>Locked · No Sheet Access</span>
+              </span>
+            )}
           </h2>
+          {lastSyncedAt && hasLiveAuthorizedData && (
+            <span className="text-[10px] font-mono text-slate-400 hidden xl:inline">
+              Synced {lastSyncedAt}
+              {syncLatencyMs !== null ? ` (${syncLatencyMs} ms)` : ''}
+            </span>
+          )}
         </div>
 
-        {/* Center / Right: View Mode Toggle & Model Filter Pills */}
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          {/* View Mode Switcher (By Model vs By Category) */}
+          {/* View Mode Switcher */}
           <div className="flex items-center p-0.5 bg-[#12141c] border border-slate-700/80 rounded-lg font-semibold">
             <button
               type="button"
@@ -368,7 +264,6 @@ export const CelestialSmartFactoryDashboard: React.FC<CelestialSmartFactoryDashb
                   ? 'bg-blue-600 text-white shadow-xs'
                   : 'text-slate-400 hover:text-slate-200'
               }`}
-              title="Display individual cards for each model combining Yield & WIP"
             >
               <Grid className="w-3 h-3" />
               <span>By Model</span>
@@ -381,16 +276,15 @@ export const CelestialSmartFactoryDashboard: React.FC<CelestialSmartFactoryDashb
                   ? 'bg-blue-600 text-white shadow-xs'
                   : 'text-slate-400 hover:text-slate-200'
               }`}
-              title="Display cards grouped by category across all models"
             >
               <ListFilter className="w-3 h-3" />
               <span>By Category</span>
             </button>
           </div>
 
-          {/* Model Selector Pills (6 Active Models: P26 & P27) */}
+          {/* Model Filter Pills */}
           <div className="flex items-center gap-0.5 p-0.5 bg-[#12141c] border border-slate-700/80 rounded-lg font-semibold overflow-x-auto scrollbar-none">
-            {['ALL', '4CS4', 'CGY4', 'PKK4', 'WGO5', 'ASK5', 'KSH5'].map((m) => (
+            {['ALL', ...liveModels.map((m) => m.model)].map((m) => (
               <button
                 key={m}
                 type="button"
@@ -407,7 +301,7 @@ export const CelestialSmartFactoryDashboard: React.FC<CelestialSmartFactoryDashb
           </div>
 
           {/* Shift Selector */}
-          <div className="hidden sm:flex items-center gap-0.5 p-0.5 bg-[#12141c] border border-slate-700/80 rounded-lg font-semibold">
+          <div className="hidden xl:flex items-center gap-0.5 p-0.5 bg-[#12141c] border border-slate-700/80 rounded-lg font-semibold">
             {(['ALL', 'Day', 'Night'] as const).map((s) => (
               <button
                 key={s}
@@ -424,10 +318,39 @@ export const CelestialSmartFactoryDashboard: React.FC<CelestialSmartFactoryDashb
             ))}
           </div>
 
-          {/* AI Insights Action Button */}
+          {/* Admin Shortcut (Only visible to Admin user) */}
+          {isAdminUser && onOpenAdminTab && (
+            <button
+              type="button"
+              onClick={onOpenAdminTab}
+              className="px-2.5 py-1 rounded-lg text-[10.5px] font-bold flex items-center gap-1 bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 transition-colors cursor-pointer"
+            >
+              <Sliders className="w-3 h-3" />
+              <span>Admin Mapping</span>
+            </button>
+          )}
+
+          {/* Sync Now Button */}
+          {googleAccessToken && hasLinkedSheets && (
+            <button
+              type="button"
+              onClick={() => void onSyncNow()}
+              disabled={syncStatus === 'syncing'}
+              className="px-2.5 py-1 rounded-lg text-[10.5px] font-bold flex items-center gap-1 bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-300 transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3 h-3 ${syncStatus === 'syncing' ? 'animate-spin' : ''}`} />
+              <span>{syncStatus === 'syncing' ? 'Syncing...' : 'Sync Now'}</span>
+            </button>
+          )}
+
+          {/* AI Insights Button */}
           <button
             type="button"
-            onClick={() => onOpenChat('Summarize yield and WIP across all 6 models: 4CS4, CGY4, PKK4, WGO5, ASK5, and KSH5.')}
+            onClick={() =>
+              onOpenChat(
+                'Summarize live Google Sheets yield and cell status across models 4CS4, CGY4, PKK4, WGO5, ASK5, and KSH5.'
+              )
+            }
             className="px-2.5 py-1 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white rounded-lg text-[10.5px] font-bold flex items-center gap-1 shadow-xs transition-all cursor-pointer"
           >
             <Sparkles className="w-3 h-3 text-amber-300" />
@@ -437,15 +360,112 @@ export const CelestialSmartFactoryDashboard: React.FC<CelestialSmartFactoryDashb
       </div>
 
       {/* ========================================================================= */}
-      {/* 2. DYNAMIC CONTENT: BASED ON VIEW MODE & MODEL SELECTION                  */}
+      {/* 2. GOOGLE OAUTH ACCESS GATE BANNER                                        */}
       {/* ========================================================================= */}
+      {!googleAccessToken && (
+        <div className="bg-gradient-to-r from-[#191d2b] via-[#1b2032] to-[#191d2b] border border-blue-500/40 rounded-2xl p-4 sm:p-5 shadow-xl flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-blue-600/20 border border-blue-500/40 text-blue-400 flex items-center justify-center shrink-0">
+              <ShieldCheck className="w-5 h-5" />
+            </div>
+            <div className="space-y-1">
+              <h3 className="text-sm font-bold text-white">
+                Authorize Google Sheets Session to Load Live Data
+              </h3>
+              <p className="text-xs text-slate-300 leading-relaxed max-w-2xl">
+                Signed in as <strong className="text-white font-mono">{googleUser?.email}</strong>. Click to grant a fresh in-memory Google Sheets token (<code className="font-mono text-blue-300">spreadsheets.readonly</code>) and load live yield data.
+              </p>
+              {displayedError && (
+                <p className="text-xs text-rose-400 font-medium pt-1">{displayedError}</p>
+              )}
+            </div>
+          </div>
+          {onGoogleSignIn && (
+            <div className="shrink-0">
+              <GoogleSignInButton
+                onClick={() => void handleTriggerGoogleSignIn(false)}
+                disabled={authLoading}
+                label={authLoading ? 'Authorizing...' : 'Authorize Google Sheets'}
+              />
+            </div>
+          )}
+        </div>
+      )}
 
-      {/* ------------------------------------------------------------------------- */}
-      {/* VIEW MODE 1: BY MODEL (Only Yield & WIP blocks per model)                 */}
-      {/* ------------------------------------------------------------------------- */}
+      {googleAccessToken && !hasLinkedSheets && (
+        <div className="bg-[#181a24] border border-blue-500/40 rounded-2xl p-4 sm:p-5 shadow-xl flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <h3 className="text-sm font-bold text-white">
+              No Google Sheets Workbook Linked Yet
+            </h3>
+            <p className="text-xs text-slate-400">
+              {isAdminUser
+                ? 'Open the Admin tab next to Help to link your P26 / P27 Google Sheets URLs and edit model cell coordinates.'
+                : 'Waiting for Admin to configure spreadsheet links, or open a shared dashboard URL containing the workbook parameters.'}
+            </p>
+          </div>
+          {isAdminUser && onOpenAdminTab && (
+            <button
+              type="button"
+              onClick={onOpenAdminTab}
+              className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer shrink-0"
+            >
+              <Sliders className="w-3.5 h-3.5" />
+              <span>Open Admin File Mapping</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {googleAccessToken && syncStatus === 'access_denied' && (
+        <div className="bg-rose-950/40 border border-rose-500/50 rounded-2xl p-4 sm:p-5 shadow-xl flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-rose-500/20 border border-rose-500/40 text-rose-400 flex items-center justify-center shrink-0">
+              <ShieldAlert className="w-5 h-5" />
+            </div>
+            <div className="space-y-1">
+              <h3 className="text-sm font-bold text-rose-200">
+                Access Denied (403) — Spreadsheet Locked
+              </h3>
+              <p className="text-xs text-rose-200/80 leading-relaxed">
+                Signed-in account <strong className="text-white font-mono">{googleUser?.email || 'Current Google Account'}</strong> does not have permission to view this Google Sheet. All yield data remains locked.
+              </p>
+              {syncError && <p className="text-[11px] font-mono text-rose-300">{syncError}</p>}
+            </div>
+          </div>
+          {onGoogleSignIn && (
+            <button
+              type="button"
+              onClick={() => void handleTriggerGoogleSignIn(true)}
+              className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold cursor-pointer shrink-0 transition-colors"
+            >
+              Switch Google Account
+            </button>
+          )}
+        </div>
+      )}
+
+      {googleAccessToken && syncStatus === 'error' && syncError && (
+        <div className="bg-amber-950/40 border border-amber-500/40 rounded-xl p-3.5 flex items-center justify-between gap-3 text-xs text-amber-200">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+            <span>{syncError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void onSyncNow()}
+            className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 font-semibold cursor-pointer shrink-0"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* 3. DYNAMIC CONTENT: MODEL CARDS (STRICTLY ACCESS-GATED)                   */}
+      {/* ========================================================================= */}
       {viewMode === 'byModel' && (
         <>
-          {/* If a single model is selected, show focused Single-Model Command Card */}
           {selectedModel !== 'ALL' && singleModelData ? (
             <div className="bg-[#181a24] border-2 border-blue-500/50 rounded-2xl p-5 shadow-2xl relative space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-700/60">
@@ -467,7 +487,7 @@ export const CelestialSmartFactoryDashboard: React.FC<CelestialSmartFactoryDashb
                     </h3>
                     <p className="text-xs text-slate-400">
                       Mapped Source: <strong className="text-slate-300 font-mono">{singleModelData.sheetName}!{singleModelData.dailyYieldCell || 'Yield'}</strong>
-                      {singleModelData.cosmeticCell && (
+                      {singleModelData.cosmeticCell && singleModelData.functionCell && (
                         <span className="ml-2 text-slate-400 font-mono text-[11px]">
                           (Cosmetic: <span className="text-emerald-400 font-bold">{singleModelData.cosmeticCell}</span>, Function: <span className="text-blue-400 font-bold">{singleModelData.functionCell}</span>)
                         </span>
@@ -478,7 +498,11 @@ export const CelestialSmartFactoryDashboard: React.FC<CelestialSmartFactoryDashb
 
                 <button
                   type="button"
-                  onClick={() => onOpenChat(`Analyze model ${singleModelData.model} yield and WIP status from sheet ${singleModelData.sheetName}.`)}
+                  onClick={() =>
+                    onOpenChat(
+                      `Analyze model ${singleModelData.model} live yield (${singleModelData.dailyYield !== null ? singleModelData.dailyYield + '%' : 'locked'}) from sheet ${singleModelData.sheetName}.`
+                    )
+                  }
                   className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer shadow-sm w-fit"
                 >
                   <MessageSquare className="w-3.5 h-3.5" />
@@ -486,317 +510,291 @@ export const CelestialSmartFactoryDashboard: React.FC<CelestialSmartFactoryDashb
                 </button>
               </div>
 
-              {/* 2 Clean Focal Blocks: Yield & WIP */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-                {/* Block 1: Yield */}
-                <div className="p-4 rounded-xl bg-[#12141c] border border-slate-700/70 flex flex-col justify-between">
-                  <div>
-                    <div className="flex items-center justify-between text-slate-400 text-xs mb-1">
-                      <span className="font-bold text-slate-200">Daily FPY (Total)</span>
-                      <span className="text-emerald-400 font-bold font-mono">
-                        Target ≥ {singleModelData.targetYield}%
-                      </span>
-                    </div>
-                    <div className="flex items-baseline gap-3">
-                      <div className="text-3xl font-black text-white tracking-tight">
-                        {singleModelData.dailyYield}%
-                      </div>
-                      {singleModelData.dailyYieldCell && (
-                        <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-blue-500/10 text-blue-400 border border-blue-500/20 font-bold">
-                          Cell {singleModelData.dailyYieldCell}
+              {singleModelData.status === 'Locked' ? (
+                <div className="p-6 rounded-xl bg-[#12141c] border border-rose-500/30 text-center space-y-2">
+                  <Lock className="w-7 h-7 text-rose-400 mx-auto" />
+                  <p className="text-sm font-bold text-white">Model Data Locked</p>
+                  <p className="text-xs text-slate-400 max-w-md mx-auto">
+                    {singleModelData.errorMessage || 'Sign in with an authorized Google account and link the spreadsheet to load live cell values.'}
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+                  <div className="p-4 rounded-xl bg-[#12141c] border border-slate-700/70 flex flex-col justify-between">
+                    <div>
+                      <div className="flex items-center justify-between text-slate-400 text-xs mb-1">
+                        <span className="font-bold text-slate-200">Daily FPY (Live Google Sheet)</span>
+                        <span className="text-emerald-400 font-bold font-mono">
+                          Target ≥ {singleModelData.targetYield}%
                         </span>
-                      )}
+                      </div>
+                      <div className="flex items-baseline gap-3">
+                        <div className="text-3xl font-black text-white tracking-tight">
+                          {singleModelData.dailyYield !== null ? `${singleModelData.dailyYield}%` : '--%'}
+                        </div>
+                        {singleModelData.dailyYieldCell && (
+                          <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-blue-500/10 text-blue-400 border border-blue-500/20 font-bold">
+                            {singleModelData.sheetName}!{singleModelData.dailyYieldCell}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {singleModelData.cosmeticCell && singleModelData.functionCell && (
+                      <div className="my-2.5 p-2 rounded-lg bg-[#181a24] border border-slate-700/60 grid grid-cols-2 gap-2 text-xs font-mono">
+                        <div className="flex items-center justify-between">
+                          <span className="text-slate-400">Cosmetic ({singleModelData.cosmeticCell}):</span>
+                          <span className="font-bold text-emerald-400">
+                            {singleModelData.cosmeticYield !== null ? `${singleModelData.cosmeticYield}%` : '--'}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <span className="text-slate-400">Function ({singleModelData.functionCell}):</span>
+                          <span className="font-bold text-blue-400">
+                            {singleModelData.functionYield !== null ? `${singleModelData.functionYield}%` : '--'}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="mt-2 pt-2 border-t border-slate-800 space-y-1 font-mono text-xs">
+                      <div className="flex items-center justify-between">
+                        <span className="text-slate-400">
+                          Yield CUM{singleModelData.cumYieldCell ? ` (${singleModelData.cumYieldCell})` : ''}:
+                        </span>
+                        <span className="font-bold text-blue-300">
+                          {singleModelData.yieldCUM !== null ? `${singleModelData.yieldCUM}%` : '--'}
+                        </span>
+                        <span className="text-slate-600">|</span>
+                        <span className="text-slate-400">Delta:</span>
+                        <span
+                          className={`font-bold ${
+                            singleModelData.dailyYield === null
+                              ? 'text-slate-400'
+                              : singleModelData.dailyYield >= singleModelData.targetYield
+                              ? 'text-emerald-400'
+                              : 'text-rose-400'
+                          }`}
+                        >
+                          {singleModelData.dailyYield !== null
+                            ? `${singleModelData.dailyYield >= singleModelData.targetYield ? '+' : ''}${(
+                                singleModelData.dailyYield - singleModelData.targetYield
+                              ).toFixed(2)}%`
+                            : '--'}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-[11px] text-slate-400 pt-0.5">
+                        <span>
+                          Input{singleModelData.inputCell ? ` (${singleModelData.inputCell})` : ''}:{' '}
+                          <strong className="text-slate-200">
+                            {singleModelData.inputQty !== null ? singleModelData.inputQty.toLocaleString() : '--'}
+                          </strong>
+                        </span>
+                        <span>
+                          Pass: <strong className="text-emerald-400">{singleModelData.plusUnits ?? '--'}</strong> | Fail:{' '}
+                          <strong className="text-rose-400">{singleModelData.minusUnits ?? '--'}</strong>
+                        </span>
+                      </div>
                     </div>
                   </div>
 
-                  {/* Cosmetic & Function Yield Breakdown if available */}
-                  {singleModelData.cosmeticYield !== undefined && singleModelData.functionYield !== undefined && (
-                    <div className="my-2.5 p-2 rounded-lg bg-[#181a24] border border-slate-700/60 grid grid-cols-2 gap-2 text-xs font-mono">
-                      <div className="flex items-center justify-between">
-                        <span className="text-slate-400">Cosmetic ({singleModelData.cosmeticCell}):</span>
-                        <span className="font-bold text-emerald-400">{singleModelData.cosmeticYield}%</span>
+                  <div className="p-4 rounded-xl bg-[#12141c] border border-slate-700/70 flex flex-col justify-between">
+                    <div>
+                      <div className="flex items-center justify-between text-slate-400 text-xs mb-1">
+                        <span className="font-bold text-slate-200">
+                          WIP / Bonepile {singleModelData.wipCell ? `(${singleModelData.wipCell})` : ''}
+                        </span>
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
                       </div>
-                      <div className="flex items-center justify-between">
-                        <span className="text-slate-400">Function ({singleModelData.functionCell}):</span>
-                        <span className="font-bold text-blue-400">{singleModelData.functionYield}%</span>
+                      <div className="text-3xl font-black text-amber-400 tracking-tight">
+                        {singleModelData.wipUnits !== null ? singleModelData.wipUnits : '--'}{' '}
+                        <span className="text-sm font-semibold text-slate-400">
+                          {singleModelData.wipUnits !== null ? 'units' : '(map WIP cell to sync)'}
+                        </span>
                       </div>
                     </div>
-                  )}
 
-                  {/* Metadata below Yield: CUM, Target delta, Input Qty */}
-                  <div className="mt-2 pt-2 border-t border-slate-800 space-y-1 font-mono text-xs">
-                    <div className="flex items-center justify-between">
-                      <span className="text-slate-400">Yield CUM:</span>
-                      <span className="font-bold text-blue-300">{singleModelData.yieldCUM}%</span>
-                      <span className="text-slate-600">|</span>
-                      <span className="text-slate-400">Delta vs Target:</span>
-                      <span className={`font-bold ${singleModelData.dailyYield >= singleModelData.targetYield ? 'text-emerald-400' : 'text-rose-400'}`}>
-                        {singleModelData.dailyYield >= singleModelData.targetYield ? '+' : ''}{(singleModelData.dailyYield - singleModelData.targetYield).toFixed(2)}%
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between text-[11px] text-slate-400 pt-0.5">
-                      <span>Input Qty: <strong className="text-slate-200">{singleModelData.inputQty.toLocaleString()}</strong></span>
-                      <span>Pass: <strong className="text-emerald-400">{singleModelData.plusUnits}</strong> | Fail: <strong className="text-rose-400">{singleModelData.minusUnits}</strong></span>
+                    <div className="mt-3 pt-3 border-t border-slate-800 space-y-1.5 font-mono text-[11px]">
+                      <div className="text-slate-400 font-semibold">Live Raw Cell Values Read via Google OAuth:</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {Object.entries(singleModelData.rawCells).map(([cell, val]) => (
+                          <span
+                            key={cell}
+                            className="px-2 py-0.5 rounded bg-[#181a24] border border-slate-700 text-slate-200"
+                          >
+                            {cell}: <strong className="text-emerald-400">{val || '<empty>'}</strong>
+                          </span>
+                        ))}
+                      </div>
                     </div>
                   </div>
                 </div>
-
-                {/* Block 2: WIP / Bonepile */}
-                <div className="p-4 rounded-xl bg-[#12141c] border border-slate-700/70 flex flex-col justify-between">
-                  <div>
-                    <div className="flex items-center justify-between text-slate-400 text-xs mb-1">
-                      <span className="font-bold text-slate-200">WIP / Bonepile</span>
-                      <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
-                    </div>
-                    <div className="text-3xl font-black text-amber-400 tracking-tight">
-                      {singleModelData.wipUnits} <span className="text-sm font-semibold text-slate-400">units</span>
-                    </div>
-                  </div>
-
-                  {/* Small Aging breakdown below WIP */}
-                  <div className="mt-3 pt-3 border-t border-slate-800 space-y-1 font-mono text-xs">
-                    <div className="flex items-center justify-between text-slate-400">
-                      <span>&lt;24h (Fresh): <strong className="text-emerald-400">{singleModelData.wipAgingFresh}</strong></span>
-                      <span>24–48h: <strong className="text-blue-400">{singleModelData.wipAgingTriage}</strong></span>
-                      <span>&gt;48h: <strong className="text-rose-400">{singleModelData.wipAgingEscalated}</strong></span>
-                    </div>
-                    <div className="text-[11px] text-slate-400 pt-0.5">
-                      Top failure: <strong className="text-slate-200">{singleModelData.topDefect}</strong>
-                    </div>
-                  </div>
-                </div>
-              </div>
+              )}
             </div>
           ) : (
-            /* Multi-Model Grid (6 Active Models Side-by-Side: P26 & P27) */
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
-              {MODELS_DATA.map((m) => (
-                <div
-                  key={m.model}
-                  onClick={() => setSelectedModel(m.model)}
-                  className="bg-[#181a24] border border-slate-700/60 hover:border-blue-500/70 rounded-xl p-3.5 shadow-lg flex flex-col justify-between transition-all duration-200 cursor-pointer group hover:scale-[1.01]"
-                >
-                  {/* Card Header: Model Name & Project Badge */}
-                  <div className="flex items-center justify-between pb-2 border-b border-slate-700/60">
-                    <div className="flex items-center gap-2">
+              {liveModels.map((m) => {
+                const isLocked = m.status === 'Locked';
+                return (
+                  <div
+                    key={m.model}
+                    onClick={() => setSelectedModel(m.model)}
+                    className={`bg-[#181a24] border rounded-xl p-3.5 shadow-lg flex flex-col justify-between transition-all duration-200 cursor-pointer group ${
+                      isLocked
+                        ? 'border-slate-700/50 opacity-85 hover:border-rose-500/40'
+                        : 'border-slate-700/60 hover:border-blue-500/70 hover:scale-[1.01]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between pb-2 border-b border-slate-700/60">
+                      <div className="flex items-center gap-2">
+                        <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: m.color }} />
+                        <h3 className="text-xs font-black text-white group-hover:text-blue-400 transition-colors">
+                          {m.fullName}
+                        </h3>
+                      </div>
                       <span
-                        className="w-2.5 h-2.5 rounded-full"
-                        style={{ backgroundColor: m.color }}
-                      />
-                      <h3 className="text-xs font-black text-white group-hover:text-blue-400 transition-colors">
-                        {m.fullName}
-                      </h3>
+                        className={`text-[9.5px] font-mono px-1.5 py-0.5 rounded font-bold flex items-center gap-1 ${
+                          isLocked
+                            ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+                            : m.status === 'Optimal'
+                            ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
+                            : 'bg-amber-500/15 text-amber-400 border border-amber-500/30'
+                        }`}
+                      >
+                        {isLocked ? <Lock className="w-2.5 h-2.5" /> : null}
+                        <span>{isLocked ? 'Locked' : m.stage}</span>
+                      </span>
                     </div>
-                    <span
-                      className={`text-[9.5px] font-mono px-1.5 py-0.5 rounded font-bold ${
-                        m.status === 'Optimal'
-                          ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
-                          : 'bg-amber-500/15 text-amber-400 border border-amber-500/30'
-                      }`}
-                    >
-                      {m.stage}
-                    </span>
-                  </div>
 
-                  {/* ONLY 2 BLOCKS: Yield & WIP (CUM, Input, Target as small text below Yield) */}
-                  <div className="grid grid-cols-2 gap-2.5 my-2.5 text-xs">
-                    {/* Block 1: Yield */}
-                    <div className="p-2.5 rounded-lg bg-[#12141c] border border-slate-800 flex flex-col justify-between">
-                      <div>
-                        <div className="flex items-center justify-between text-[10px] text-slate-400 font-medium">
-                          <span>Daily FPY</span>
-                          {m.dailyYieldCell && (
-                            <span className="font-mono text-[9px] text-blue-400 bg-blue-500/10 px-1 py-0.2 rounded font-bold">
-                              {m.dailyYieldCell}
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-xl font-black text-white tracking-tight mt-0.5">
-                          {m.dailyYield}%
-                        </div>
-                      </div>
-                      {/* Subtext below Yield: Cosmetic & Function, CUM, Target, Input */}
-                      <div className="mt-2 pt-1.5 border-t border-slate-800/80 space-y-1 text-[9.5px] font-mono text-slate-400">
-                        {m.cosmeticYield !== undefined && m.functionYield !== undefined && (
-                          <div className="flex items-center justify-between text-[9px] text-slate-300 pb-1 border-b border-slate-800/60">
-                            <span>Cos: <strong className="text-emerald-400">{m.cosmeticYield}%</strong> <span className="text-slate-500 text-[8px]">({m.cosmeticCell})</span></span>
-                            <span>Func: <strong className="text-blue-400">{m.functionYield}%</strong> <span className="text-slate-500 text-[8px]">({m.functionCell})</span></span>
+                    <div className="grid grid-cols-2 gap-2.5 my-2.5 text-xs">
+                      <div className="p-2.5 rounded-lg bg-[#12141c] border border-slate-800 flex flex-col justify-between">
+                        <div>
+                          <div className="flex items-center justify-between text-[10px] text-slate-400 font-medium">
+                            <span>Daily FPY</span>
+                            {m.dailyYieldCell && (
+                              <span className="font-mono text-[9px] text-blue-400 bg-blue-500/10 px-1 py-0.2 rounded font-bold">
+                                {m.dailyYieldCell}
+                              </span>
+                            )}
                           </div>
-                        )}
-                        <div className="flex items-center justify-between">
-                          <span>CUM: <strong className="text-blue-300">{m.yieldCUM}%</strong></span>
-                          <span>Tgt: <strong className="text-slate-300">{m.targetYield}%</strong></span>
+                          <div className="text-xl font-black text-white tracking-tight mt-0.5">
+                            {isLocked ? '--%' : m.dailyYield !== null ? `${m.dailyYield}%` : '--%'}
+                          </div>
                         </div>
-                        <div className="truncate text-slate-400 pt-0.5">
-                          Input: <strong className="text-slate-200">{m.inputQty.toLocaleString()}</strong> ({m.plusUnits}P / {m.minusUnits}F)
+
+                        <div className="mt-2 pt-1.5 border-t border-slate-800/80 space-y-1 text-[9.5px] font-mono text-slate-400">
+                          {m.cosmeticCell && m.functionCell && (
+                            <div className="flex items-center justify-between text-[9px] text-slate-300 pb-1 border-b border-slate-800/60">
+                              <span>
+                                Cos: <strong className="text-emerald-400">{isLocked || m.cosmeticYield === null ? '--' : `${m.cosmeticYield}%`}</strong>
+                              </span>
+                              <span>
+                                Func: <strong className="text-blue-400">{isLocked || m.functionYield === null ? '--' : `${m.functionYield}%`}</strong>
+                              </span>
+                            </div>
+                          )}
+                          <div className="flex items-center justify-between">
+                            <span>
+                              CUM: <strong className="text-blue-300">{isLocked || m.yieldCUM === null ? '--' : `${m.yieldCUM}%`}</strong>
+                            </span>
+                            <span>
+                              Tgt: <strong className="text-slate-300">{m.targetYield}%</strong>
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="p-2.5 rounded-lg bg-[#12141c] border border-slate-800 flex flex-col justify-between">
+                        <div>
+                          <div className="flex items-center justify-between text-[10px] text-slate-400 font-medium">
+                            <span>WIP / Volume</span>
+                            {isLocked ? (
+                              <Lock className="w-2.5 h-2.5 text-rose-400" />
+                            ) : (
+                              <CheckCircle2 className="w-2.5 h-2.5 text-emerald-400" />
+                            )}
+                          </div>
+                          <div className="text-xl font-black text-amber-400 tracking-tight mt-0.5 font-mono">
+                            {isLocked ? '--' : m.wipUnits !== null ? m.wipUnits : '--'}{' '}
+                            <span className="text-[10px] font-normal text-slate-400">units</span>
+                          </div>
+                        </div>
+                        <div className="mt-2 pt-1.5 border-t border-slate-800/80 space-y-0.5 text-[9.5px] font-mono text-slate-400">
+                          <div className="truncate">
+                            Sheet: <strong className="text-slate-200">{m.sheetName}</strong>
+                          </div>
+                          <div className="truncate">
+                            In: <strong className="text-slate-200">{isLocked || m.inputQty === null ? '--' : m.inputQty}</strong> | P:{' '}
+                            <strong className="text-emerald-400">{isLocked || m.plusUnits === null ? '--' : m.plusUnits}</strong>
+                          </div>
                         </div>
                       </div>
                     </div>
 
-                    {/* Block 2: WIP / Bonepile */}
-                    <div className="p-2.5 rounded-lg bg-[#12141c] border border-slate-800 flex flex-col justify-between">
-                      <div>
-                        <div className="flex items-center justify-between text-[10px] text-slate-400 font-medium">
-                          <span>WIP / Bonepile</span>
-                          <AlertTriangle className="w-2.5 h-2.5 text-amber-400" />
-                        </div>
-                        <div className="text-xl font-black text-amber-400 tracking-tight mt-0.5 font-mono">
-                          {m.wipUnits} <span className="text-[10px] font-normal text-slate-400">units</span>
-                        </div>
-                      </div>
-                      {/* Subtext below WIP: Aging breakdown */}
-                      <div className="mt-2 pt-1.5 border-t border-slate-800/80 space-y-0.5 text-[9.5px] font-mono text-slate-400">
-                        <div className="flex items-center justify-between">
-                          <span>&lt;24h: <strong className="text-emerald-400">{m.wipAgingFresh}</strong></span>
-                          <span>24-48h: <strong className="text-blue-400">{m.wipAgingTriage}</strong></span>
-                        </div>
-                        <div className="pt-0.5">
-                          &gt;48h: <strong className={m.wipAgingEscalated > 0 ? 'text-rose-400' : 'text-slate-400'}>{m.wipAgingEscalated} units</strong>
-                        </div>
-                      </div>
+                    <div className="pt-1.5 border-t border-slate-800/80 flex items-center justify-between text-[10px]">
+                      <span className="text-slate-400 truncate max-w-[210px]">
+                        {isLocked
+                          ? m.errorMessage || 'Google Sheets access required'
+                          : `Live cell ${m.sheetName}!${m.dailyYieldCell}`}
+                      </span>
+                      <span className="text-blue-400 font-semibold flex items-center gap-0.5 group-hover:translate-x-0.5 transition-transform">
+                        <span>Inspect</span>
+                        <ChevronRight className="w-3 h-3" />
+                      </span>
                     </div>
                   </div>
-
-                  {/* Card Footer: Top Defect & Zoom */}
-                  <div className="pt-1.5 border-t border-slate-800/80 flex items-center justify-between text-[10px]">
-                    <span className="text-slate-400 truncate max-w-[200px]" title={m.topDefect}>
-                      Top: <strong className="text-slate-300">{m.topDefect}</strong>
-                    </span>
-                    <span className="text-blue-400 font-semibold flex items-center gap-0.5 group-hover:translate-x-0.5 transition-transform">
-                      <span>Zoom</span>
-                      <ChevronRight className="w-3 h-3" />
-                    </span>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </>
       )}
 
-      {/* ------------------------------------------------------------------------- */}
-      {/* VIEW MODE 2: BY CATEGORY (Grouped across all 6 models)                    */}
-      {/* ------------------------------------------------------------------------- */}
+      {/* VIEW MODE 2: BY CATEGORY */}
       {viewMode === 'byCategory' && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {/* Card 1: ALL MODELS YIELD & YIELD CUM COMPARISON */}
           <div className="bg-[#181a24] border border-slate-700/60 rounded-xl p-4 shadow-lg space-y-3">
             <div className="flex items-center justify-between pb-2 border-b border-slate-700/60">
               <div className="flex items-center gap-2">
                 <TrendingUp className="w-4 h-4 text-emerald-400" />
                 <h3 className="text-xs font-bold text-white uppercase tracking-wider">
-                  Yield &amp; Yield CUM by Model
+                  Live Yield &amp; CUM by Model
                 </h3>
               </div>
               <span className="text-[10px] font-mono text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20">
-                Fleet Avg: {totalFleetStats.yieldAvg}%
+                Fleet Avg: {totalFleetStats.yieldAvg !== null ? `${totalFleetStats.yieldAvg}%` : 'Locked'}
               </span>
             </div>
 
             <div className="space-y-2 text-xs">
-              {MODELS_DATA.map((m) => (
+              {liveModels.map((m) => (
                 <div key={m.model} className="p-2 rounded-lg bg-[#12141c] border border-slate-800 flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: m.color }} />
                     <span className="font-bold text-white font-mono">{m.model}</span>
-                    <span className="text-[10px] text-slate-400">({m.project} · {m.stage})</span>
+                    <span className="text-[10px] text-slate-400">({m.sheetName}!{m.dailyYieldCell})</span>
                   </div>
                   <div className="flex items-center gap-3 font-mono">
-                    {m.cosmeticYield !== undefined && m.functionYield !== undefined && (
-                      <span className="text-slate-400 text-[10px] hidden sm:inline">
-                        Cos: <strong className="text-emerald-400">{m.cosmeticYield}%</strong> | Func: <strong className="text-blue-400">{m.functionYield}%</strong>
+                    {m.status === 'Locked' ? (
+                      <span className="text-[10px] text-rose-400 flex items-center gap-1">
+                        <Lock className="w-3 h-3" /> Locked
                       </span>
+                    ) : (
+                      <>
+                        <span className="text-slate-300">
+                          Daily: <strong className="text-white">{m.dailyYield !== null ? `${m.dailyYield}%` : '--'}</strong>
+                        </span>
+                        <span className="text-blue-300">
+                          CUM: <strong>{m.yieldCUM !== null ? `${m.yieldCUM}%` : '--'}</strong>
+                        </span>
+                      </>
                     )}
-                    <span className="text-slate-300">
-                      Daily: <strong className="text-white">{m.dailyYield}%</strong>
-                    </span>
-                    <span className="text-blue-300">
-                      CUM: <strong>{m.yieldCUM}%</strong>
-                    </span>
-                    <span
-                      className={`text-[9.5px] px-1.5 py-0.5 rounded font-bold ${
-                        m.dailyYield >= m.targetYield
-                          ? 'bg-emerald-500/20 text-emerald-300'
-                          : 'bg-amber-500/20 text-amber-300'
-                      }`}
-                    >
-                      {m.dailyYield >= m.targetYield ? 'PASS' : 'LAG'}
-                    </span>
                   </div>
                 </div>
               ))}
             </div>
           </div>
 
-          {/* Card 2: ALL MODELS WIP & BONEPILE DISTRIBUTION */}
-          <div className="bg-[#181a24] border border-slate-700/60 rounded-xl p-4 shadow-lg space-y-3">
-            <div className="flex items-center justify-between pb-2 border-b border-slate-700/60">
-              <div className="flex items-center gap-2">
-                <AlertTriangle className="w-4 h-4 text-amber-400" />
-                <h3 className="text-xs font-bold text-white uppercase tracking-wider">
-                  WIP &amp; Bonepile Units by Model
-                </h3>
-              </div>
-              <span className="text-[10px] font-mono text-amber-400 bg-amber-500/10 px-2 py-0.5 rounded border border-amber-500/20 font-bold">
-                Total WIP: {totalFleetStats.wip} units
-              </span>
-            </div>
-
-            <div className="space-y-2 text-xs">
-              {MODELS_DATA.map((m) => (
-                <div key={m.model} className="p-2 rounded-lg bg-[#12141c] border border-slate-800 flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: m.color }} />
-                    <span className="font-bold text-white font-mono">{m.model}</span>
-                    <span className="text-[10px] text-slate-400">WIP</span>
-                  </div>
-                  <div className="flex items-center gap-3.5 font-mono text-xs">
-                    <span className="text-amber-400 font-bold">{m.wipUnits} units</span>
-                    <span className="text-slate-400 text-[10px]">
-                      &lt;24h: <strong className="text-slate-200">{m.wipAgingFresh}</strong> | 24-48h: <strong className="text-slate-200">{m.wipAgingTriage}</strong> | &gt;48h: <strong className={m.wipAgingEscalated > 0 ? 'text-rose-400' : 'text-slate-400'}>{m.wipAgingEscalated}</strong>
-                    </span>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          {/* Card 3: ALL MODELS INPUT & THROUGHPUT (Plus vs Minus) */}
-          <div className="bg-[#181a24] border border-slate-700/60 rounded-xl p-4 shadow-lg space-y-3">
-            <div className="flex items-center justify-between pb-2 border-b border-slate-700/60">
-              <div className="flex items-center gap-2">
-                <Box className="w-4 h-4 text-blue-400" />
-                <h3 className="text-xs font-bold text-white uppercase tracking-wider">
-                  Input Qty &amp; Throughput by Model
-                </h3>
-              </div>
-              <span className="text-[10px] font-mono text-slate-300">
-                Total Input: {totalFleetStats.input.toLocaleString()}
-              </span>
-            </div>
-
-            <div className="space-y-2 text-xs">
-              {MODELS_DATA.map((m) => (
-                <div key={m.model} className="p-2 rounded-lg bg-[#12141c] border border-slate-800">
-                  <div className="flex items-center justify-between mb-1 font-mono">
-                    <span className="font-bold text-white flex items-center gap-1.5">
-                      <span className="w-2 h-2 rounded-full" style={{ backgroundColor: m.color }} />
-                      <span>{m.model}</span>
-                    </span>
-                    <span className="text-slate-300">
-                      Input: <strong className="text-white">{m.inputQty}</strong> (Pass: <span className="text-emerald-400">{m.plusUnits}</span> | Fallout: <span className="text-rose-400">{m.minusUnits}</span>)
-                    </span>
-                  </div>
-                  <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden flex">
-                    <div style={{ width: `${(m.plusUnits / m.inputQty) * 100}%` }} className="h-full bg-emerald-500" />
-                    <div style={{ width: `${(m.minusUnits / m.inputQty) * 100}%` }} className="h-full bg-rose-500" />
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          {/* Card 4: DEFECT PARETO (TOP FAILURES) */}
           <div className="bg-[#181a24] border border-slate-700/60 rounded-xl p-4 shadow-lg space-y-3">
             <div className="flex items-center justify-between pb-2 border-b border-slate-700/60">
               <div className="flex items-center gap-2">
@@ -806,218 +804,191 @@ export const CelestialSmartFactoryDashboard: React.FC<CelestialSmartFactoryDashb
                 </h3>
               </div>
               <span className="text-[10px] font-mono text-rose-300 bg-rose-500/10 px-2 py-0.5 rounded border border-rose-500/20">
-                370 Defect Units
+                {hasLiveAuthorizedData ? 'Authorized View' : 'Locked'}
               </span>
             </div>
 
-            <div className="space-y-2 text-xs">
-              {TOP_DEFECTS.slice(0, 5).map((d, idx) => (
-                <div key={d.id} className="p-2 rounded-lg bg-[#12141c] border border-slate-800 flex items-center justify-between">
-                  <div className="flex items-center gap-2 truncate max-w-[240px]">
-                    <span className="text-slate-400 font-mono text-[10px]">#{idx + 1}</span>
-                    <span className="text-white font-medium truncate" title={d.code}>{d.code}</span>
+            {!hasLiveAuthorizedData ? (
+              <div className="p-6 text-center text-xs text-slate-400 space-y-2 bg-[#12141c] rounded-lg border border-slate-800">
+                <Lock className="w-5 h-5 text-rose-400 mx-auto" />
+                <p>Failure Pareto hidden until Google Sheets OAuth permission is verified.</p>
+              </div>
+            ) : (
+              <div className="space-y-2 text-xs">
+                {TOP_DEFECTS.slice(0, 5).map((d, idx) => (
+                  <div key={d.id} className="p-2 rounded-lg bg-[#12141c] border border-slate-800 flex items-center justify-between">
+                    <div className="flex items-center gap-2 truncate max-w-[240px]">
+                      <span className="text-slate-400 font-mono text-[10px]">#{idx + 1}</span>
+                      <span className="text-white font-medium truncate" title={d.code}>{d.code}</span>
+                    </div>
+                    <div className="flex items-center gap-2 font-mono">
+                      <span className="text-slate-300 font-bold">{d.count} u</span>
+                      <span className="text-[9.5px] px-1.5 py-0.2 rounded bg-rose-500/20 text-rose-300">
+                        {d.category}
+                      </span>
+                    </div>
                   </div>
-                  <div className="flex items-center gap-2 font-mono">
-                    <span className="text-slate-300 font-bold">{d.count} u</span>
-                    <span className="text-[9.5px] px-1.5 py-0.2 rounded bg-rose-500/20 text-rose-300">
-                      {d.category}
-                    </span>
-                  </div>
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}
 
       {/* ========================================================================= */}
-      {/* 3. ROW: YIELD TRENDING CHARTS & MULTI-MODEL RUN CHART                     */}
+      {/* 4. ACCESS-GATED TELEMETRY SECTIONS                                        */}
       {/* ========================================================================= */}
-      <div className="bg-[#181a24] border border-slate-700/60 rounded-xl p-4 sm:p-5 shadow-lg space-y-3">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2 border-b border-slate-700/60">
-          <div>
-            <h3 className="text-xs font-bold text-white uppercase tracking-wider flex items-center gap-2">
-              <BarChart3 className="w-4 h-4 text-blue-400" />
-              <span>Sustaining Yield Trend Run Chart (8/1 – 8/8)</span>
-            </h3>
-            <p className="text-[11px] text-slate-400 mt-0.5">
-              Historical yield trajectory across shifts with target baseline (98.50%).
-            </p>
+      {!hasLiveAuthorizedData ? (
+        <div className="bg-[#181a24] border border-slate-700/60 rounded-xl p-8 text-center space-y-3 shadow-lg">
+          <div className="w-12 h-12 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-rose-400 mx-auto flex items-center justify-center">
+            <Lock className="w-6 h-6" />
           </div>
-
-          {/* Model Legend */}
-          <div className="flex flex-wrap items-center gap-3 text-xs font-mono">
-            <span className="flex items-center gap-1.5 text-blue-400">
-              <span className="w-2.5 h-2.5 rounded-full bg-blue-500" />
-              <span>4CS4</span>
-            </span>
-            <span className="flex items-center gap-1.5 text-amber-400">
-              <span className="w-2.5 h-2.5 rounded-full bg-amber-500" />
-              <span>CGY4</span>
-            </span>
-            <span className="flex items-center gap-1.5 text-purple-400">
-              <span className="w-2.5 h-2.5 rounded-full bg-purple-500" />
-              <span>PKK4</span>
-            </span>
-            <span className="flex items-center gap-1.5 text-emerald-400">
-              <span className="w-2.5 h-2.5 rounded-full bg-emerald-500" />
-              <span>WGO5</span>
-            </span>
-            <span className="flex items-center gap-1.5 text-rose-400 text-[10.5px]">
-              <span className="w-3 border-t-2 border-dashed border-rose-500" />
-              <span>Target 98.5%</span>
-            </span>
-          </div>
+          <h3 className="text-sm font-bold text-white">
+            Factory Telemetry &amp; Bonepile Inventory Locked
+          </h3>
+          <p className="text-xs text-slate-400 max-w-lg mx-auto leading-relaxed">
+            To protect confidential production yields and defect records, this dashboard never displays hardcoded numbers when Google Sheets access is missing. Authorize your Google account and ensure it has viewer access to the linked spreadsheet.
+          </p>
         </div>
-
-        {/* SVG Multi-Line Chart */}
-        <div className="relative h-48 w-full mt-2">
-          <svg className="w-full h-full overflow-visible" viewBox="0 0 700 180" preserveAspectRatio="none">
-            {/* Grid lines */}
-            {[30, 65, 100, 135].map((y, idx) => (
-              <line key={idx} x1="0" y1={y} x2="700" y2={y} stroke="#282f42" strokeDasharray="4 4" strokeWidth="1" />
-            ))}
-
-            {/* Target 98.5% Line */}
-            <line x1="0" y1="75" x2="700" y2="75" stroke="#e11d48" strokeDasharray="6 4" strokeWidth="1.5" />
-
-            {/* 4CS4 Line (Blue) */}
-            <path d="M 50,78 L 135,68 L 220,58 L 305,54 L 390,62 L 475,45 L 560,50 L 645,38" fill="none" stroke="#3b82f6" strokeWidth="2.5" strokeLinecap="round" />
-
-            {/* CGY4 Line (Amber) */}
-            <path d="M 50,150 L 135,138 L 220,144 L 305,158 L 390,120 L 475,98 L 560,85 L 645,78" fill="none" stroke="#f59e0b" strokeWidth="2" strokeLinecap="round" />
-
-            {/* PKK4 Line (Purple) */}
-            <path d="M 50,118 L 135,110 L 220,100 L 305,106 L 390,90 L 475,80 L 560,86 L 645,74" fill="none" stroke="#a855f7" strokeWidth="2" strokeLinecap="round" />
-
-            {/* WGO5 Line (Emerald) */}
-            <path d="M 50,125 L 135,118 L 220,112 L 305,120 L 390,105 L 475,96 L 560,92 L 645,88" fill="none" stroke="#10b981" strokeWidth="2" strokeLinecap="round" />
-
-            {/* Interactive Data Dots */}
-            {YIELD_TREND_DAYS.map((d, i) => {
-              const cx = 50 + i * 85;
-              return (
-                <g key={i} className="cursor-pointer group" onMouseEnter={() => setHoveredTrendDay(d)}>
-                  <circle cx={cx} cy={[78, 68, 58, 54, 62, 45, 50, 38][i]} r="4.5" fill="#3b82f6" stroke="#ffffff" strokeWidth="1.5" className="transition-transform group-hover:scale-150" />
-                </g>
-              );
-            })}
-          </svg>
-
-          {/* X Axis Labels */}
-          <div className="flex justify-between px-6 text-[11px] text-slate-400 font-mono pt-1 border-t border-slate-700/60">
-            {YIELD_TREND_DAYS.map((d) => (
-              <span key={d.date} className={`cursor-pointer ${hoveredTrendDay?.date === d.date ? 'text-blue-400 font-bold' : ''}`}>
-                {d.date}
+      ) : (
+        <>
+          <div className="bg-[#181a24] border border-slate-700/60 rounded-xl p-4 sm:p-5 shadow-lg space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2 border-b border-slate-700/60">
+              <div>
+                <h3 className="text-xs font-bold text-white uppercase tracking-wider flex items-center gap-2">
+                  <BarChart3 className="w-4 h-4 text-blue-400" />
+                  <span>Live Google Sheets Daily FPY vs Target</span>
+                </h3>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  Directly computed from live spreadsheet cells ({workbookMeta.p26?.title || workbookMeta.p27?.title || 'Connected Sheet'}).
+                </p>
+              </div>
+              <span className="text-xs font-mono text-emerald-400 font-bold">
+                Fleet Avg: {totalFleetStats.yieldAvg !== null ? `${totalFleetStats.yieldAvg}%` : '--'}
               </span>
-            ))}
-          </div>
-        </div>
+            </div>
 
-        {/* Hovered Date Stats */}
-        {hoveredTrendDay && (
-          <div className="p-2 rounded-lg bg-[#12141c] border border-blue-500/40 flex items-center justify-between text-xs font-mono">
-            <span className="text-slate-300">
-              Date: <strong className="text-white">{hoveredTrendDay.date}</strong> | Plus: <strong className="text-emerald-400">{hoveredTrendDay.plus}</strong> | Minus: <strong className="text-rose-400">{hoveredTrendDay.minus}</strong>
-            </span>
-            <div className="flex items-center gap-3">
-              <span className="text-blue-400 font-bold">4CS4: {hoveredTrendDay.yield4CS4}%</span>
-              <span className="text-amber-400 font-bold">CGY4: {hoveredTrendDay.yieldCGY4}%</span>
-              <span className="text-purple-400 font-bold">PKK4: {hoveredTrendDay.yieldPKK4}%</span>
-              <span className="text-emerald-400 font-bold">WGO5: {hoveredTrendDay.yieldWGO5}%</span>
+            <div className="space-y-2.5 pt-1">
+              {liveModels
+                .filter((m) => m.status !== 'Locked')
+                .map((m) => {
+                  const val = m.dailyYield ?? 0;
+                  const widthPct = Math.max(0, Math.min(100, val));
+                  return (
+                    <div key={m.model} className="space-y-1 text-xs">
+                      <div className="flex items-center justify-between font-mono">
+                        <span className="font-bold text-white flex items-center gap-2">
+                          <span className="w-2 h-2 rounded-full" style={{ backgroundColor: m.color }} />
+                          <span>{m.model}</span>
+                          <span className="text-[10px] text-slate-400">
+                            ({m.sheetName}!{m.dailyYieldCell})
+                          </span>
+                        </span>
+                        <span className="text-slate-200">
+                          <strong>{m.dailyYield !== null ? `${m.dailyYield}%` : '--'}</strong>{' '}
+                          <span className="text-slate-500">/ Target {m.targetYield}%</span>
+                        </span>
+                      </div>
+                      <div className="w-full h-2 rounded-full bg-[#12141c] overflow-hidden border border-slate-800">
+                        <div
+                          className="h-full rounded-full transition-all duration-500"
+                          style={{
+                            width: `${widthPct}%`,
+                            backgroundColor: val >= m.targetYield ? m.color : '#f59e0b',
+                          }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
             </div>
           </div>
-        )}
-      </div>
 
-      {/* ========================================================================= */}
-      {/* 4. ROW: BONEPILE & WIP DEFECT INVENTORY TABLE                             */}
-      {/* ========================================================================= */}
-      <div className="bg-[#181a24] border border-slate-700/60 rounded-xl p-4 sm:p-5 shadow-lg space-y-3">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-2 border-b border-slate-700/60">
-          <div className="flex items-center gap-2">
-            <Wrench className="w-4 h-4 text-amber-400" />
-            <h3 className="text-xs font-bold text-white uppercase tracking-wider">
-              Bonepile &amp; WIP Inventory
-            </h3>
-            <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-bold">
-              {filteredBonepile.length} units listed
-            </span>
+          <div className="bg-[#181a24] border border-slate-700/60 rounded-xl p-4 sm:p-5 shadow-lg space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-2 border-b border-slate-700/60">
+              <div className="flex items-center gap-2">
+                <Wrench className="w-4 h-4 text-amber-400" />
+                <h3 className="text-xs font-bold text-white uppercase tracking-wider">
+                  Bonepile &amp; WIP Inventory
+                </h3>
+                <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-bold">
+                  {filteredBonepile.length} units listed
+                </span>
+              </div>
+
+              <div className="relative w-48 sm:w-56">
+                <Search className="w-3 h-3 absolute left-2.5 top-2.5 text-slate-400" />
+                <input
+                  type="text"
+                  value={bonepileSearch}
+                  onChange={(e) => setBonepileSearch(e.target.value)}
+                  placeholder="Search DSN, model, station..."
+                  className="w-full pl-8 pr-2.5 py-1 text-xs bg-[#12141c] border border-slate-700/70 rounded-lg text-white placeholder-slate-500 focus:outline-none focus:border-blue-400"
+                />
+              </div>
+            </div>
+
+            <div className="overflow-x-auto rounded-lg border border-slate-700/60 bg-[#12141c]">
+              <table className="w-full text-left text-xs border-collapse">
+                <thead>
+                  <tr className="bg-[#1c202e] text-slate-300 border-b border-slate-700/60 font-semibold text-[11px]">
+                    <th className="py-2 px-3">DSN</th>
+                    <th className="py-2 px-3">Model</th>
+                    <th className="py-2 px-3">Station</th>
+                    <th className="py-2 px-3">Failure Description</th>
+                    <th className="py-2 px-3">DRI</th>
+                    <th className="py-2 px-3">Aging</th>
+                    <th className="py-2 px-3">Status</th>
+                    <th className="py-2 px-3">Lock</th>
+                    <th className="py-2 px-3 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800 text-slate-200">
+                  {filteredBonepile.map((row) => (
+                    <tr key={row.dsn} className="hover:bg-slate-800/40 transition-colors">
+                      <td className="py-2 px-3 font-mono font-bold text-blue-300">{row.dsn}</td>
+                      <td className="py-2 px-3 font-semibold text-white">{row.model}</td>
+                      <td className="py-2 px-3 font-mono text-[11px] text-slate-300">{row.station}</td>
+                      <td className="py-2 px-3 max-w-xs truncate text-slate-200" title={row.defectDesc}>{row.defectDesc}</td>
+                      <td className="py-2 px-3 font-medium text-slate-300">{row.dri}</td>
+                      <td className="py-2 px-3 font-mono text-[10.5px]">
+                        <span className={`px-1.5 py-0.5 rounded font-bold ${row.agingHours <= 24 ? 'text-emerald-400 bg-emerald-500/10' : row.agingHours <= 48 ? 'text-blue-400 bg-blue-500/10' : 'text-rose-400 bg-rose-500/20'}`}>
+                          {row.agingHours}h
+                        </span>
+                      </td>
+                      <td className="py-2 px-3">
+                        <span className="text-[10px] px-1.5 py-0.5 rounded font-bold bg-slate-800 text-slate-300">
+                          {row.status}
+                        </span>
+                      </td>
+                      <td className="py-2 px-3">
+                        {row.isLocked ? (
+                          <span className="text-[10px] text-rose-400 font-bold flex items-center gap-1" title={row.lockReason}>
+                            <Lock className="w-2.5 h-2.5" /> Locked
+                          </span>
+                        ) : (
+                          <span className="text-[10px] text-slate-400 flex items-center gap-1">
+                            <Unlock className="w-2.5 h-2.5 text-slate-500" /> Normal
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2 px-3 text-right">
+                        <button
+                          type="button"
+                          onClick={() => onOpenChat(`Check disposition history for unit DSN ${row.dsn} model ${row.model} at station ${row.station}`)}
+                          className="px-2 py-0.5 bg-[#222736] hover:bg-blue-600 text-blue-300 hover:text-white rounded text-[10px] font-semibold transition-colors cursor-pointer"
+                        >
+                          Ask AI
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
-
-          {/* Search bar */}
-          <div className="relative w-48 sm:w-56">
-            <Search className="w-3 h-3 absolute left-2.5 top-2.5 text-slate-400" />
-            <input
-              type="text"
-              value={bonepileSearch}
-              onChange={(e) => setBonepileSearch(e.target.value)}
-              placeholder="Search DSN, model, station..."
-              className="w-full pl-8 pr-2.5 py-1 text-xs bg-[#12141c] border border-slate-700/70 rounded-lg text-white placeholder-slate-500 focus:outline-none focus:border-blue-400"
-            />
-          </div>
-        </div>
-
-        {/* Bonepile Table */}
-        <div className="overflow-x-auto rounded-lg border border-slate-700/60 bg-[#12141c]">
-          <table className="w-full text-left text-xs border-collapse">
-            <thead>
-              <tr className="bg-[#1c202e] text-slate-300 border-b border-slate-700/60 font-semibold text-[11px]">
-                <th className="py-2 px-3">DSN</th>
-                <th className="py-2 px-3">Model</th>
-                <th className="py-2 px-3">Station</th>
-                <th className="py-2 px-3">Failure Description</th>
-                <th className="py-2 px-3">DRI</th>
-                <th className="py-2 px-3">Aging</th>
-                <th className="py-2 px-3">Status</th>
-                <th className="py-2 px-3">Lock</th>
-                <th className="py-2 px-3 text-right">Action</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-800 text-slate-200">
-              {filteredBonepile.map((row) => (
-                <tr key={row.dsn} className="hover:bg-slate-800/40 transition-colors">
-                  <td className="py-2 px-3 font-mono font-bold text-blue-300">{row.dsn}</td>
-                  <td className="py-2 px-3 font-semibold text-white">{row.model}</td>
-                  <td className="py-2 px-3 font-mono text-[11px] text-slate-300">{row.station}</td>
-                  <td className="py-2 px-3 max-w-xs truncate text-slate-200" title={row.defectDesc}>{row.defectDesc}</td>
-                  <td className="py-2 px-3 font-medium text-slate-300">{row.dri}</td>
-                  <td className="py-2 px-3 font-mono text-[10.5px]">
-                    <span className={`px-1.5 py-0.5 rounded font-bold ${row.agingHours <= 24 ? 'text-emerald-400 bg-emerald-500/10' : row.agingHours <= 48 ? 'text-blue-400 bg-blue-500/10' : 'text-rose-400 bg-rose-500/20'}`}>
-                      {row.agingHours}h
-                    </span>
-                  </td>
-                  <td className="py-2 px-3">
-                    <span className="text-[10px] px-1.5 py-0.5 rounded font-bold bg-slate-800 text-slate-300">
-                      {row.status}
-                    </span>
-                  </td>
-                  <td className="py-2 px-3">
-                    {row.isLocked ? (
-                      <span className="text-[10px] text-rose-400 font-bold flex items-center gap-1" title={row.lockReason}>
-                        <Lock className="w-2.5 h-2.5" /> Locked
-                      </span>
-                    ) : (
-                      <span className="text-[10px] text-slate-400 flex items-center gap-1">
-                        <Unlock className="w-2.5 h-2.5 text-slate-500" /> Normal
-                      </span>
-                    )}
-                  </td>
-                  <td className="py-2 px-3 text-right">
-                    <button
-                      type="button"
-                      onClick={() => onOpenChat(`Check disposition history for unit DSN ${row.dsn} model ${row.model} at station ${row.station}`)}
-                      className="px-2 py-0.5 bg-[#222736] hover:bg-blue-600 text-blue-300 hover:text-white rounded text-[10px] font-semibold transition-colors cursor-pointer"
-                    >
-                      Ask AI
-                    </button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
+        </>
+      )}
     </div>
   );
 };

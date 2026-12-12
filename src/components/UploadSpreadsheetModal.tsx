@@ -9,6 +9,7 @@ interface UploadSpreadsheetModalProps {
   onClose: () => void;
   onImportSuccess: (records: ProductionRecord[]) => void;
   onOpenAnalysisInChat?: (analysisText: string) => void;
+  googleAccessToken?: string | null;
 }
 
 export const UploadSpreadsheetModal: React.FC<UploadSpreadsheetModalProps> = ({
@@ -16,6 +17,7 @@ export const UploadSpreadsheetModal: React.FC<UploadSpreadsheetModalProps> = ({
   onClose,
   onImportSuccess,
   onOpenAnalysisInChat,
+  googleAccessToken = null,
 }) => {
   const [activeTab, setActiveTab] = useState<'upload' | 'link'>('link');
   const [isDragging, setIsDragging] = useState(false);
@@ -73,9 +75,14 @@ export const UploadSpreadsheetModal: React.FC<UploadSpreadsheetModalProps> = ({
         throw new Error('Please enter a valid Google Sheets URL.');
       }
 
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (googleAccessToken) {
+        headers['Authorization'] = `Bearer ${googleAccessToken}`;
+      }
+
       const res = await fetch('/api/production/auto-analyze-sheet', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify(payload),
       });
 

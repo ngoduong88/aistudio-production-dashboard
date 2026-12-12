@@ -1,6 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { Share2, Copy, Check, X, ExternalLink, Globe } from 'lucide-react';
 
+import { extractSpreadsheetId, loadSpreadsheetConfig } from '../services/googleSheetsService';
+
 interface ShareWebsiteModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -9,12 +11,22 @@ interface ShareWebsiteModalProps {
 export const ShareWebsiteModal: React.FC<ShareWebsiteModalProps> = ({ isOpen, onClose }) => {
   const [copiedLink, setCopiedLink] = useState(false);
 
-  // Compute clean public preview URL
-  const sharedUrl = typeof window !== 'undefined'
-    ? window.location.origin.includes('ais-dev')
+  // Compute clean public preview URL including connected spreadsheet IDs (never tokens!)
+  const sharedUrl = (() => {
+    if (typeof window === 'undefined') {
+      return 'https://ais-pre-zcwnkizf6imrlf7paq4elw-668080273858.asia-east1.run.app';
+    }
+    const origin = window.location.origin.includes('ais-dev')
       ? window.location.origin.replace('ais-dev', 'ais-pre')
-      : window.location.href
-    : 'https://ais-pre-zcwnkizf6imrlf7paq4elw-668080273858.asia-east1.run.app';
+      : window.location.origin;
+    const url = new URL(origin + window.location.pathname);
+    const cfg = loadSpreadsheetConfig();
+    const p26Id = extractSpreadsheetId(cfg.p26SpreadsheetUrl);
+    const p27Id = extractSpreadsheetId(cfg.p27SpreadsheetUrl);
+    if (p26Id) url.searchParams.set('p26', p26Id);
+    if (p27Id) url.searchParams.set('p27', p27Id);
+    return url.toString();
+  })();
 
   const copyShareLink = () => {
     navigator.clipboard.writeText(sharedUrl);

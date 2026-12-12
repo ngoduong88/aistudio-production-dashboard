@@ -9,6 +9,7 @@ interface ProductionChatbotProps {
   activeShiftFilter: string;
   isOpen: boolean;
   onClose: () => void;
+  googleAccessToken?: string | null;
 }
 
 const INITIAL_GREETING: ChatMessage = {
@@ -168,6 +169,7 @@ export const ProductionChatbot: React.FC<ProductionChatbotProps> = ({
   activeShiftFilter,
   isOpen,
   onClose,
+  googleAccessToken = null,
 }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([INITIAL_GREETING]);
   const [input, setInput] = useState('');
@@ -231,9 +233,14 @@ export const ProductionChatbot: React.FC<ProductionChatbotProps> = ({
         })),
       };
 
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (googleAccessToken) {
+        headers['Authorization'] = `Bearer ${googleAccessToken}`;
+      }
+
       const response = await fetch('/api/production/chat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           message: prompt,
           history: messages.map((m) => ({ role: m.role, content: m.content })),

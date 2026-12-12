@@ -1,10 +1,13 @@
 import express from 'express';
+import http from 'http';
 import { createServer as createViteServer } from 'vite';
 import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
+import { WebSocketServer, WebSocket } from 'ws';
 
 dotenv.config();
 
@@ -217,8 +220,28 @@ You can now ask me any question about this spreadsheet naturally without explain
 - *"What is the current yield trend across lines?"*`;
 }
 
-// Fetch Google Sheet as CSV
-async function fetchGoogleSheetCsv(sheetUrl: string): Promise<{ success: boolean; csvText?: string; error?: string; sheetId?: string }> {
+// Convert 2D values grid from Google Sheets API to CSV string
+function rowsToCsv(values: any[][]): string {
+  return values
+    .map((row) =>
+      (Array.isArray(row) ? row : [])
+        .map((cell) => {
+          const s = cell === null || cell === undefined ? '' : String(cell);
+          if (s.includes('"') || s.includes(',') || s.includes('\n') || s.includes('\r')) {
+            return `"${s.replace(/"/g, '""')}"`;
+          }
+          return s;
+        })
+        .join(',')
+    )
+    .join('\n');
+}
+
+// Fetch Google Sheet as CSV (uses Google Sheets API v4 with Bearer token when authenticated)
+async function fetchGoogleSheetCsv(
+  sheetUrl: string,
+  authHeader?: string
+): Promise<{ success: boolean; csvText?: string; error?: string; sheetId?: string }> {
   try {
     const match = sheetUrl.match(/https:\/\/docs\.google\.com\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/i);
     if (!match) {
@@ -226,8 +249,79 @@ async function fetchGoogleSheetCsv(sheetUrl: string): Promise<{ success: boolean
     }
     const sheetId = match[1];
     const gidMatch = sheetUrl.match(/gid=(\d+)/);
-    const gid = gidMatch ? gidMatch[1] : '0';
-    const exportUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=csv&gid=${gid}`;
+    const gid = gidMatch ? gidMatch[1] : null;
+
+    // 1. Authenticated Google Sheets API v4 fetch using user's OAuth Bearer token
+    if (authHeader && authHeader.toLowerCase().startsWith('bearer ')) {
+      const metaUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+        sheetId
+      )}?fields=properties.title,sheets.properties(sheetId,title)`;
+
+      const metaRes = await fetch(metaUrl, {
+        headers: { Authorization: authHeader },
+      });
+
+      if (metaRes.status === 401 || metaRes.status === 403) {
+        return {
+          success: false,
+          error: 'GOOGLE_SHEET_RESTRICTED',
+          sheetId,
+        };
+      }
+
+      if (!metaRes.ok) {
+        const errBody = await metaRes.json().catch(() => ({}));
+        return {
+          success: false,
+          error: errBody?.error?.message || `Google Sheets API returned HTTP ${metaRes.status}.`,
+          sheetId,
+        };
+      }
+
+      const metaData: any = await metaRes.json();
+      const sheets: any[] = metaData.sheets || [];
+      let targetTab = sheets[0]?.properties?.title || 'Sheet1';
+      if (gid) {
+        const matchedSheet = sheets.find((s) => String(s?.properties?.sheetId) === gid);
+        if (matchedSheet?.properties?.title) {
+          targetTab = matchedSheet.properties.title;
+        }
+      }
+
+      const escapedTab = targetTab.replace(/'/g, "''");
+      const range = `'${escapedTab}'!A1:CZ250`;
+      const valuesUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+        sheetId
+      )}/values/${encodeURIComponent(range)}?valueRenderOption=FORMATTED_VALUE`;
+
+      const valRes = await fetch(valuesUrl, {
+        headers: { Authorization: authHeader },
+      });
+
+      if (valRes.status === 401 || valRes.status === 403) {
+        return {
+          success: false,
+          error: 'GOOGLE_SHEET_RESTRICTED',
+          sheetId,
+        };
+      }
+
+      if (!valRes.ok) {
+        const errBody = await valRes.json().catch(() => ({}));
+        return {
+          success: false,
+          error: errBody?.error?.message || `Google Sheets values fetch failed (${valRes.status}).`,
+          sheetId,
+        };
+      }
+
+      const valData: any = await valRes.json();
+      const csvText = rowsToCsv(valData.values || []);
+      return { success: true, csvText, sheetId };
+    }
+
+    // 2. Unauthenticated fallback for publicly shared sheets only
+    const exportUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=csv&gid=${gid || '0'}`;
 
     const res = await fetch(exportUrl, {
       headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
@@ -237,13 +331,12 @@ async function fetchGoogleSheetCsv(sheetUrl: string): Promise<{ success: boolean
     if (!res.ok) {
       return {
         success: false,
-        error: `Google Sheets returned HTTP ${res.status}. Access may be restricted.`,
+        error: res.status === 401 || res.status === 403 ? 'GOOGLE_SHEET_RESTRICTED' : `Google Sheets returned HTTP ${res.status}. Access may be restricted.`,
         sheetId,
       };
     }
 
     const text = await res.text();
-    // If Google returned an HTML login page instead of CSV
     if (text.includes('<!DOCTYPE html') || text.includes('accounts.google.com')) {
       return {
         success: false,
@@ -258,19 +351,7 @@ async function fetchGoogleSheetCsv(sheetUrl: string): Promise<{ success: boolean
   }
 }
 
-// Live active cell cache for P26 & P27 telemetry
-const LIVE_CALIBRATED_CELLS: Record<string, string> = {
-  // 4CS4 (Sheet '4CS4')
-  'BW67': '99.83%', // FPY Cosmetic
-  'BW68': '98.86%', // FPY Function
-  'BW69': '98.69%', // FPY Total (Daily Yield) =PRODUCT(BW67:CB68)
-  'BX69': '98.85%', // Yield CUM
-  // CGY4 / PKK4 (Rows 69 to 71)
-  'BW70': '98.52%', // Function FPY
-  'BW71': '98.40%', // Total Daily FPY
-};
-
-// Lookup cell in sheet
+// Lookup cell in preloaded local sheet (no hardcoded fake overrides)
 function lookupP26Cell(cellRef: string) {
   const match = cellRef.trim().toUpperCase().match(/^([A-Z]+)(\d+)$/);
   if (!match) return null;
@@ -278,26 +359,21 @@ function lookupP26Cell(cellRef: string) {
   const rowNum = parseInt(match[2], 10);
   const colIdx = colToIdx(colLetter);
   const rowIdx = rowNum - 1;
-  const upperCell = cellRef.trim().toUpperCase();
 
   if (rowIdx < 0 || rowIdx >= p26SheetRows.length) {
-    const fallbackVal = LIVE_CALIBRATED_CELLS[upperCell] || '';
     return {
       cellRef,
       colLetter,
       rowNum,
       colIdx,
-      value: fallbackVal,
-      exists: Boolean(fallbackVal),
+      value: '',
+      exists: false,
       row: [],
     };
   }
 
   const row = p26SheetRows[rowIdx];
-  let value = colIdx < row.length ? row[colIdx] : '';
-  if (!value && LIVE_CALIBRATED_CELLS[upperCell]) {
-    value = LIVE_CALIBRATED_CELLS[upperCell];
-  }
+  const value = colIdx < row.length ? row[colIdx] : '';
 
   return {
     cellRef,
@@ -325,7 +401,7 @@ app.post('/api/production/auto-analyze-sheet', async (req, res) => {
     } else if (csvContent) {
       targetCsv = csvContent;
     } else if (url) {
-      const fetchResult = await fetchGoogleSheetCsv(url);
+      const fetchResult = await fetchGoogleSheetCsv(url, req.headers.authorization);
       if (!fetchResult.success) {
         if (fetchResult.error === 'GOOGLE_SHEET_RESTRICTED') {
           return res.status(403).json({
@@ -465,7 +541,7 @@ The current chatbox can collect and confirm this setup. Image comparison and wri
     const gSheetMatch = trimmedMsg.match(/https:\/\/docs\.google\.com\/spreadsheets\/d\/([a-zA-Z0-9-_]+)[^\s]*/i);
     if (gSheetMatch) {
       const gSheetUrl = gSheetMatch[0];
-      const fetchResult = await fetchGoogleSheetCsv(gSheetUrl);
+      const fetchResult = await fetchGoogleSheetCsv(gSheetUrl, req.headers.authorization);
 
       if (!fetchResult.success) {
         if (fetchResult.error === 'GOOGLE_SHEET_RESTRICTED') {
@@ -671,13 +747,657 @@ CRITICAL INSTRUCTIONS:
   }
 });
 
+// ============================================================================
+// REAL-TIME APPS SCRIPT WEBHOOK & WEBSOCKET PUSH (/api/webhook/summary & /ws/summaries)
+// ============================================================================
+export type WebhookSummaryType = 'line_down' | 'mil';
+
+export interface WebhookSummarySection {
+  heading: string;
+  bullets: string[];
+}
+
+export interface WebhookSummaryEntry {
+  id: string;
+  type: WebhookSummaryType;
+  sourceName: string;
+  title: string;
+  subtitle: string;
+  bodyLines: string[];
+  sections: WebhookSummarySection[];
+  pendingCount: number | null;
+  resumedCount: number | null;
+  ongoingIssueCount: number | null;
+  status: 'critical' | 'warning' | 'resolved' | 'info';
+  receivedAt: string;
+  rawFormat: 'google_chat_cards_v2' | 'google_chat_cards' | 'google_chat_text' | 'json';
+}
+
+const DATA_DIR = path.resolve(__dirname, '.data');
+const WEBHOOK_STORE_PATH = path.resolve(DATA_DIR, 'webhook_summaries.json');
+const MAX_STORED_SUMMARIES = 50;
+
+function ensureDataDir() {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+}
+
+function loadStoredSummaries(): WebhookSummaryEntry[] {
+  try {
+    ensureDataDir();
+    if (!fs.existsSync(WEBHOOK_STORE_PATH)) return [];
+    const raw = fs.readFileSync(WEBHOOK_STORE_PATH, 'utf-8');
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (err: any) {
+    console.warn('[WEBHOOK STORE] Read failed:', err?.message);
+    return [];
+  }
+}
+
+function saveStoredSummaries(items: WebhookSummaryEntry[]) {
+  try {
+    ensureDataDir();
+    fs.writeFileSync(
+      WEBHOOK_STORE_PATH,
+      JSON.stringify(items.slice(0, MAX_STORED_SUMMARIES), null, 2),
+      'utf-8'
+    );
+  } catch (err: any) {
+    console.warn('[WEBHOOK STORE] Write failed:', err?.message);
+  }
+}
+
+let webhookSummaries: WebhookSummaryEntry[] = loadStoredSummaries();
+
+// Convert simple Google Chat HTML formatting (<br>, <b>, <font>, etc.) into safe plain text lines
+function stripChatMarkupToText(input: string): string {
+  if (!input) return '';
+  return String(input)
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|h[1-6])>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .trim();
+}
+
+function splitCleanLines(text: string): string[] {
+  return stripChatMarkupToText(text)
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !/^show more$/i.test(l));
+}
+
+function parseLinesToSections(lines: string[]): WebhookSummarySection[] {
+  const sections: WebhookSummarySection[] = [];
+  let current: WebhookSummarySection = { heading: 'Overview', bullets: [] };
+
+  for (const line of lines) {
+    const clean = line.replace(/^[•\-*]\s*/, '').trim();
+    if (!clean) continue;
+
+    const isHeading =
+      /^(pending line down|resumed line down|mil details|highlights|summary|models impacted)/i.test(
+        clean.replace(/^[^\w]+/, '')
+      ) ||
+      (/^[🔴🟢🟡⚠️●◆▪]/u.test(line) && clean.endsWith(':'));
+
+    if (isHeading) {
+      if (current.bullets.length > 0) {
+        sections.push(current);
+      }
+      current = {
+        heading: clean.replace(/:$/, ''),
+        bullets: [],
+      };
+    } else {
+      current.bullets.push(clean);
+    }
+  }
+
+  if (current.bullets.length > 0) {
+    sections.push(current);
+  }
+  return sections;
+}
+
+function detectSummaryType(explicitType: unknown, combinedText: string): WebhookSummaryType {
+  const normalizedExplicit = String(explicitType || '').toLowerCase().trim();
+  if (normalizedExplicit === 'line_down' || normalizedExplicit === 'linedown') return 'line_down';
+  if (normalizedExplicit === 'mil' || normalizedExplicit === 'main_issue_list') return 'mil';
+
+  const lower = combinedText.toLowerCase();
+  if (
+    lower.includes('line down') ||
+    lower.includes('downtime') ||
+    lower.includes('pending line') ||
+    lower.includes('resumed line')
+  ) {
+    return 'line_down';
+  }
+  if (
+    lower.includes('mil summary') ||
+    lower.includes('main issue') ||
+    lower.includes('mil details')
+  ) {
+    return 'mil';
+  }
+  return 'line_down';
+}
+
+function normalizeWebhookPayload(payload: any): WebhookSummaryEntry {
+  const receivedAt = new Date().toISOString();
+  const id = `wh_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+
+  if (!payload || typeof payload !== 'object') {
+    const text = String(payload || '').trim();
+    const lines = splitCleanLines(text);
+    const title = lines[0] || 'Apps Script Summary';
+    const bodyLines = lines.slice(1);
+    const type = detectSummaryType(undefined, text);
+    return {
+      id,
+      type,
+      sourceName: 'Apps Script Webhook',
+      title,
+      subtitle: '',
+      bodyLines,
+      sections: parseLinesToSections(bodyLines),
+      pendingCount: null,
+      resumedCount: null,
+      ongoingIssueCount: null,
+      status: 'info',
+      receivedAt,
+      rawFormat: 'google_chat_text',
+    };
+  }
+
+  let rawFormat: WebhookSummaryEntry['rawFormat'] = 'json';
+  let title = typeof payload.title === 'string' ? stripChatMarkupToText(payload.title) : '';
+  let subtitle = typeof payload.subtitle === 'string' ? stripChatMarkupToText(payload.subtitle) : '';
+  let sourceName =
+    typeof payload.sourceName === 'string'
+      ? payload.sourceName.trim()
+      : typeof payload.botName === 'string'
+        ? payload.botName.trim()
+        : 'Apps Script Bot';
+
+  const extractedLines: string[] = [];
+  const extractedSections: WebhookSummarySection[] = [];
+
+  // 1) Google Chat cardsV2 support
+  if (Array.isArray(payload.cardsV2) && payload.cardsV2.length > 0) {
+    rawFormat = 'google_chat_cards_v2';
+    for (const wrapper of payload.cardsV2) {
+      const card = wrapper?.card || wrapper;
+      if (!title && card?.header?.title) {
+        title = stripChatMarkupToText(card.header.title);
+      }
+      if (!subtitle && card?.header?.subtitle) {
+        subtitle = stripChatMarkupToText(card.header.subtitle);
+      }
+      if (Array.isArray(card?.sections)) {
+        for (const sec of card.sections) {
+          const secHeader = sec?.header ? stripChatMarkupToText(sec.header) : '';
+          const secBullets: string[] = [];
+          if (Array.isArray(sec?.widgets)) {
+            for (const w of sec.widgets) {
+              if (w?.textParagraph?.text) {
+                const lines = splitCleanLines(w.textParagraph.text);
+                lines.forEach((l) => {
+                  extractedLines.push(l);
+                  secBullets.push(l.replace(/^[•\-*]\s*/, ''));
+                });
+              } else if (w?.decoratedText) {
+                const parts = [
+                  w.decoratedText.topLabel,
+                  w.decoratedText.text,
+                  w.decoratedText.bottomLabel,
+                ]
+                  .filter(Boolean)
+                  .map((p: string) => stripChatMarkupToText(p));
+                const combined = parts.join(' — ');
+                if (combined) {
+                  extractedLines.push(combined);
+                  secBullets.push(combined);
+                }
+              }
+            }
+          }
+          if (secBullets.length > 0) {
+            extractedSections.push({
+              heading: secHeader || 'Summary Details',
+              bullets: secBullets,
+            });
+          }
+        }
+      }
+    }
+  } else if (Array.isArray(payload.cards) && payload.cards.length > 0) {
+    // 2) Legacy Google Chat cards v1 support
+    rawFormat = 'google_chat_cards';
+    for (const card of payload.cards) {
+      if (!title && card?.header?.title) {
+        title = stripChatMarkupToText(card.header.title);
+      }
+      if (!subtitle && card?.header?.subtitle) {
+        subtitle = stripChatMarkupToText(card.header.subtitle);
+      }
+      if (Array.isArray(card?.sections)) {
+        for (const sec of card.sections) {
+          const secHeader = sec?.header ? stripChatMarkupToText(sec.header) : '';
+          const secBullets: string[] = [];
+          if (Array.isArray(sec?.widgets)) {
+            for (const w of sec.widgets) {
+              if (w?.textParagraph?.text) {
+                const lines = splitCleanLines(w.textParagraph.text);
+                lines.forEach((l) => {
+                  extractedLines.push(l);
+                  secBullets.push(l.replace(/^[•\-*]\s*/, ''));
+                });
+              } else if (w?.keyValue) {
+                const kv = [w.keyValue.topLabel, w.keyValue.content, w.keyValue.bottomLabel]
+                  .filter(Boolean)
+                  .map((p: string) => stripChatMarkupToText(p))
+                  .join(' — ');
+                if (kv) {
+                  extractedLines.push(kv);
+                  secBullets.push(kv);
+                }
+              }
+            }
+          }
+          if (secBullets.length > 0) {
+            extractedSections.push({
+              heading: secHeader || 'Summary Details',
+              bullets: secBullets,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  // 3) Plain text / JSON array fields fallback or addition
+  const textCandidate =
+    payload.text || payload.summaryText || payload.summary || payload.message?.text || '';
+  if (typeof textCandidate === 'string' && textCandidate.trim()) {
+    if (rawFormat === 'json' && !payload.title && !Array.isArray(payload.items)) {
+      rawFormat = 'google_chat_text';
+    }
+    const textLines = splitCleanLines(textCandidate);
+    if (!title && textLines.length > 0) {
+      title = textLines[0];
+      textLines.slice(1).forEach((l) => {
+        if (!subtitle && /^generated by/i.test(l)) {
+          subtitle = l;
+        } else {
+          extractedLines.push(l);
+        }
+      });
+    } else {
+      textLines.forEach((l) => extractedLines.push(l));
+    }
+  }
+
+  if (Array.isArray(payload.lines)) {
+    payload.lines.forEach((l: unknown) => {
+      const cleaned = stripChatMarkupToText(String(l || ''));
+      if (cleaned) extractedLines.push(cleaned);
+    });
+  }
+  if (Array.isArray(payload.items)) {
+    payload.items.forEach((item: any) => {
+      if (typeof item === 'string') {
+        const cleaned = stripChatMarkupToText(item);
+        if (cleaned) extractedLines.push(cleaned);
+      } else if (item && typeof item === 'object') {
+        const label = item.model || item.line || item.label || '';
+        const detail = item.detail || item.text || item.summary || '';
+        const formatted = label && detail ? `${label}: ${detail}` : detail || label;
+        if (formatted) extractedLines.push(stripChatMarkupToText(formatted));
+      }
+    });
+  }
+  if (Array.isArray(payload.sections) && extractedSections.length === 0) {
+    for (const sec of payload.sections) {
+      if (sec && typeof sec === 'object') {
+        const bullets = Array.isArray(sec.bullets)
+          ? sec.bullets.map((b: unknown) => stripChatMarkupToText(String(b || ''))).filter(Boolean)
+          : [];
+        if (bullets.length > 0) {
+          extractedSections.push({
+            heading: stripChatMarkupToText(String(sec.heading || sec.title || 'Details')),
+            bullets,
+          });
+          bullets.forEach((b: string) => extractedLines.push(b));
+        }
+      }
+    }
+  }
+
+  const combinedText = [title, subtitle, ...extractedLines].join('\n');
+  const type = detectSummaryType(payload.type || payload.reportType, combinedText);
+
+  if (!title) {
+    title =
+      type === 'line_down'
+        ? 'CUMULATIVE LINE DOWNTIME SUMMARY REPORT'
+        : 'MIL SUMMARY REPORT';
+  }
+
+  // Extract metrics from payload or natural text
+  let pendingCount: number | null =
+    typeof payload.pendingCount === 'number' ? payload.pendingCount : null;
+  let resumedCount: number | null =
+    typeof payload.resumedCount === 'number' ? payload.resumedCount : null;
+  let ongoingIssueCount: number | null =
+    typeof payload.ongoingIssueCount === 'number' ? payload.ongoingIssueCount : null;
+
+  if (pendingCount === null) {
+    const m = combinedText.match(/(\d+)\s*line\(s\)\s*currently\s*pending/i);
+    if (m) pendingCount = parseInt(m[1], 10);
+  }
+  if (resumedCount === null) {
+    const m = combinedText.match(/(\d+)\s*RESUMED\s*LINE\s*DOWN/i);
+    if (m) resumedCount = parseInt(m[1], 10);
+  }
+  if (ongoingIssueCount === null) {
+    const m = combinedText.match(/(\d+)\s*ongoing\s*main\s*issue/i);
+    if (m) ongoingIssueCount = parseInt(m[1], 10);
+  }
+
+  let status: WebhookSummaryEntry['status'] = 'info';
+  if (payload.status && ['critical', 'warning', 'resolved', 'info'].includes(payload.status)) {
+    status = payload.status;
+  } else if (type === 'line_down') {
+    if (pendingCount !== null && pendingCount > 0) status = 'critical';
+    else if (pendingCount === 0) status = 'resolved';
+    else status = /pending line down/i.test(combinedText) ? 'critical' : 'warning';
+  } else {
+    status = ongoingIssueCount !== null && ongoingIssueCount > 0 ? 'warning' : 'info';
+  }
+
+  const finalSections =
+    extractedSections.length > 0 ? extractedSections : parseLinesToSections(extractedLines);
+
+  return {
+    id,
+    type,
+    sourceName,
+    title,
+    subtitle,
+    bodyLines: extractedLines.slice(0, 60),
+    sections: finalSections,
+    pendingCount,
+    resumedCount,
+    ongoingIssueCount,
+    status,
+    receivedAt,
+    rawFormat,
+  };
+}
+
+// WebSocket server on /ws/summaries
+const wss = new WebSocketServer({ noServer: true });
+const wsClients = new Set<WebSocket>();
+
+wss.on('connection', (ws) => {
+  wsClients.add(ws);
+  try {
+    ws.send(
+      JSON.stringify({
+        event: 'summary:init',
+        summaries: webhookSummaries,
+      })
+    );
+  } catch (err) {
+    console.warn('[WS] Initial send error:', err);
+  }
+
+  ws.on('close', () => {
+    wsClients.delete(ws);
+  });
+
+  ws.on('error', () => {
+    wsClients.delete(ws);
+  });
+});
+
+function broadcastSummaryEvent(summary: WebhookSummaryEntry) {
+  const message = JSON.stringify({
+    event: 'summary:received',
+    summary,
+  });
+  for (const client of wsClients) {
+    if (client.readyState === WebSocket.OPEN) {
+      try {
+        client.send(message);
+      } catch (err) {
+        console.warn('[WS] Broadcast error:', err);
+      }
+    }
+  }
+}
+
+function ingestWebhookPayload(payload: any): WebhookSummaryEntry {
+  const entry = normalizeWebhookPayload(payload);
+  webhookSummaries = [entry, ...webhookSummaries].slice(0, MAX_STORED_SUMMARIES);
+  saveStoredSummaries(webhookSummaries);
+  broadcastSummaryEvent(entry);
+  return entry;
+}
+
+// GET stored summaries
+app.get('/api/webhook/summaries', (req, res) => {
+  const typeFilter = req.query.type;
+  const filtered =
+    typeFilter === 'line_down' || typeFilter === 'mil'
+      ? webhookSummaries.filter((s) => s.type === typeFilter)
+      : webhookSummaries;
+  const latestLineDown = webhookSummaries.find((s) => s.type === 'line_down') || null;
+  const latestMil = webhookSummaries.find((s) => s.type === 'mil') || null;
+
+  res.json({
+    ok: true,
+    summaries: filtered,
+    latestByType: {
+      line_down: latestLineDown,
+      mil: latestMil,
+    },
+  });
+});
+
+// POST incoming webhook from Google Apps Script (supports JSON & Google Chat cardsV2/cards/text)
+app.post('/api/webhook/summary', (req, res) => {
+  const configuredSecret = process.env.WEBHOOK_SECRET?.trim();
+  if (configuredSecret) {
+    const provided =
+      req.header('X-Webhook-Token') ||
+      (typeof req.query.token === 'string' ? req.query.token : '');
+    if (provided !== configuredSecret) {
+      return res.status(401).json({ ok: false, error: 'Invalid webhook token.' });
+    }
+  }
+
+  const body = req.body;
+  if (!body || (typeof body === 'object' && Object.keys(body).length === 0)) {
+    return res.status(400).json({ ok: false, error: 'Empty webhook payload.' });
+  }
+
+  try {
+    const entry = ingestWebhookPayload(body);
+    console.log(
+      `[WEBHOOK RECEIVED] type=${entry.type} format=${entry.rawFormat} title="${entry.title}" clients=${wsClients.size}`
+    );
+    return res.json({
+      ok: true,
+      id: entry.id,
+      type: entry.type,
+      receivedAt: entry.receivedAt,
+      connectedClients: wsClients.size,
+      summary: entry,
+    });
+  } catch (err: any) {
+    console.error('[WEBHOOK ERROR]', err);
+    return res.status(500).json({ ok: false, error: err?.message || 'Failed to parse webhook' });
+  }
+});
+
+// Explicit Admin test trigger to simulate Apps Script Chat Cards push
+app.post('/api/webhook/test', (req, res) => {
+  const kind = req.body?.kind === 'mil' ? 'mil' : 'line_down';
+  const nowStr = new Date().toLocaleString('en-US', {
+    month: '2-digit',
+    day: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+
+  const samplePayload =
+    kind === 'mil'
+      ? {
+          type: 'mil',
+          sourceName: 'ShaBiChatBot (Test)',
+          cardsV2: [
+            {
+              cardId: 'mil-summary-test',
+              card: {
+                header: {
+                  title: 'MIL SUMMARY REPORT: 6 ongoing main issue(s) discussed',
+                  subtitle: `Generated by Gemini AI: ${nowStr} (Past 12 hrs cumulative | 19 chat groups scanned)`,
+                },
+                sections: [
+                  {
+                    header: 'Model Breakdown',
+                    widgets: [
+                      {
+                        textParagraph: {
+                          text:
+                            '• <b>4CS4</b>: 3x QT 1M units (Broken components/SLB connector deform), 3x FATP-RF-CELL & RF-WIFI units (Broken C10108 / Floating coaxial cable), 3x SA-QT-1M units (SLB/CLB deform/broken), 2x WTX units (Shifted/deformed Fof foam)<br>' +
+                            '• <b>CGY4</b>: 3x FATP-QT-1M units (Tape on flam main not remove), 2x WT Fail units (Foreign object on ENCL sidekey / Misassembled FOF TSPK PSA), 1x Abnormal LED light OQC unit (Retest IQC)<br>' +
+                            '• <b>PKK4</b>: 2x DS-COMBO units (ALS window deformation), 2x RF-CELL units (Loose screw ANT4), 1x Mcam unit (Retest IQC)',
+                        },
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          ],
+        }
+      : {
+          type: 'line_down',
+          sourceName: 'ShaBiChatBot (Test)',
+          cardsV2: [
+            {
+              cardId: 'line-down-test',
+              card: {
+                header: {
+                  title: 'CUMULATIVE LINE DOWNTIME SUMMARY REPORT: 2 line(s) currently pending',
+                  subtitle: `Generated by Gemini AI: ${nowStr} (Past 24 hrs cumulative | 7 chat groups scanned)`,
+                },
+                sections: [
+                  {
+                    header: 'Model Totals',
+                    widgets: [
+                      {
+                        textParagraph: {
+                          text:
+                            '• <b>4CS4</b>: 2 incident(s) - ~8h 50m (1 pending, 1 resumed)<br>' +
+                            '• <b>CGY4</b>: 8 incident(s) - ~3h 31m (1 pending, 7 resumed)<br>' +
+                            '• <b>PKK4</b>: 0 downtime',
+                        },
+                      },
+                    ],
+                  },
+                  {
+                    header: 'PENDING LINE DOWN',
+                    widgets: [
+                      {
+                        textParagraph: {
+                          text:
+                            '[#872 - Line Down] 4CS4/FATP line 1/M08 Toein auto downtime in ~8h 25m (since 01:00 12/12). Machine stopped working; MAE moved production cover to line 2 while investigating & replacing motor. DRI Do Tung Lam, Tuan Anh (Leo)<br>' +
+                            '[#1616 - Line Down] CGY4/BG Line 2/ASSY-BG-CCDSCREW-BKTDOWN-AUTO downtime in ~13m (since 09:45 12/12). Have 5x remain tape bracket in position XX4 in 1 hour; MAE is investigating issue. DRI AE Yasuo, Xuan Nguyen',
+                        },
+                      },
+                    ],
+                  },
+                  {
+                    header: '8 RESUMED LINE DOWN',
+                    widgets: [
+                      {
+                        textParagraph: {
+                          text: '8 incident(s) resumed normally across 4CS4 (1) and CGY4 (7).',
+                        },
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          ],
+        };
+
+  const entry = ingestWebhookPayload(samplePayload);
+  return res.json({ ok: true, summary: entry, connectedClients: wsClients.size });
+});
+
+app.delete('/api/webhook/summaries/:id', (req, res) => {
+  const { id } = req.params;
+  webhookSummaries = webhookSummaries.filter((s) => s.id !== id);
+  saveStoredSummaries(webhookSummaries);
+  for (const client of wsClients) {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(JSON.stringify({ event: 'summary:init', summaries: webhookSummaries }));
+    }
+  }
+  res.json({ ok: true, remaining: webhookSummaries.length });
+});
+
+app.delete('/api/webhook/summaries', (_req, res) => {
+  webhookSummaries = [];
+  saveStoredSummaries([]);
+  for (const client of wsClients) {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(JSON.stringify({ event: 'summary:init', summaries: [] }));
+    }
+  }
+  res.json({ ok: true });
+});
+
 // Health check endpoint
 app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
 });
 
-// Mount Vite or static server
+// Mount Vite or static server and attach WebSocket upgrade handler
 async function startServer() {
+  const server = http.createServer(app);
+
+  server.on('upgrade', (request, socket, head) => {
+    try {
+      const url = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
+      if (url.pathname === '/ws/summaries') {
+        wss.handleUpgrade(request, socket, head, (ws) => {
+          wss.emit('connection', ws, request);
+        });
+      } else {
+        socket.destroy();
+      }
+    } catch {
+      socket.destroy();
+    }
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: process.env.DISABLE_HMR !== 'true' },
@@ -694,8 +1414,8 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, () => {
-    console.log(`Server running on port ${PORT}`);
+  server.listen(PORT, () => {
+    console.log(`Server running on port ${PORT} (WebSocket /ws/summaries enabled)`);
   });
 }
 

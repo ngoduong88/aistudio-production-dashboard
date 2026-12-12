@@ -14,21 +14,36 @@ import { CelestialProductionDashboard } from './components/CelestialProductionDa
 import { INITIAL_PRODUCTION_RECORDS } from './data/sampleProductionData';
 import { ProductionRecord, ProductionKPIs, DashboardTemplate } from './types';
 import { exportRecordsToExcel, exportRecordsToCsv } from './utils/spreadsheetHelper';
-import { MessageSquare, Upload, FileSpreadsheet, Layers } from 'lucide-react';
+import { MessageSquare, Upload, FileSpreadsheet } from 'lucide-react';
+import type { User } from 'firebase/auth';
+import { initAuth, googleSignIn, logoutGoogle } from './services/googleAuth';
+import { clearSpreadsheetMetadataCache } from './services/googleSheetsService';
 
 export default function App() {
-  const [authenticatedUser, setAuthenticatedUser] = useState<string | null>(() => {
+  const [authReady, setAuthReady] = useState(false);
+  const [googleUser, setGoogleUser] = useState<User | null>(null);
+  const [googleAccessToken, setGoogleAccessToken] = useState<string | null>(null);
+
+  useEffect(() => {
     if (typeof window !== 'undefined') {
-      try {
-        const session = localStorage.getItem('fih_auth_session');
-        if (session) {
-          const parsed = JSON.parse(session);
-          if (parsed?.email) return parsed.email;
-        }
-      } catch {}
+      localStorage.removeItem('fih_auth_session');
     }
-    return null;
-  });
+    const unsubscribe = initAuth(
+      (user, token) => {
+        setGoogleUser(user);
+        setGoogleAccessToken(token);
+        setAuthReady(true);
+      },
+      () => {
+        setGoogleUser(null);
+        setGoogleAccessToken(null);
+        setAuthReady(true);
+      }
+    );
+    return () => unsubscribe();
+  }, []);
+
+  const authenticatedUser = googleUser?.email || null;
 
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     if (typeof window !== 'undefined') {
@@ -116,14 +131,45 @@ export default function App() {
     setRecords(INITIAL_PRODUCTION_RECORDS);
   };
 
-  const handleSignOut = () => {
-    localStorage.removeItem('fih_auth_session');
-    setAuthenticatedUser(null);
+  const handleGoogleSignIn = async (forceAccountSelect = false) => {
+    const result = await googleSignIn(forceAccountSelect);
+    if (result) {
+      setGoogleUser(result.user);
+      setGoogleAccessToken(result.accessToken);
+    }
+    return result;
   };
 
-  // If user is not authenticated with corporate email, present corporate gate
-  if (!authenticatedUser) {
-    return <CompanyAccessGate onAuthenticate={(email) => setAuthenticatedUser(email)} />;
+  const handleSignOut = async () => {
+    localStorage.removeItem('fih_auth_session');
+    clearSpreadsheetMetadataCache();
+    try {
+      await logoutGoogle();
+    } catch {
+      // ignore if not signed into firebase
+    }
+    setGoogleUser(null);
+    setGoogleAccessToken(null);
+  };
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-[#13151b] flex items-center justify-center text-xs text-slate-400">
+        Verifying Google session...
+      </div>
+    );
+  }
+
+  // If user is not signed in with Google, show Google OAuth gate
+  if (!googleUser) {
+    return (
+      <CompanyAccessGate
+        onGoogleAuthenticate={(user, accessToken) => {
+          setGoogleUser(user);
+          setGoogleAccessToken(accessToken);
+        }}
+      />
+    );
   }
 
   // 1. Template: Celestial Dark (Matches user uploaded capture)
@@ -142,6 +188,9 @@ export default function App() {
           onSignOut={handleSignOut}
           onChangeTemplate={setCurrentTemplate}
           onUpdateRecords={setRecords}
+          googleUser={googleUser}
+          googleAccessToken={googleAccessToken}
+          onGoogleSignIn={handleGoogleSignIn}
         />
 
         {/* Floating or Docked AI Copilot Chatbot */}
@@ -152,6 +201,7 @@ export default function App() {
           activeShiftFilter={activeShiftFilter}
           isOpen={isChatOpen}
           onClose={() => setIsChatOpen(false)}
+          googleAccessToken={googleAccessToken}
         />
 
         {/* Upload Spreadsheet Modal */}
@@ -159,6 +209,7 @@ export default function App() {
           isOpen={isUploadModalOpen}
           onClose={() => setIsUploadModalOpen(false)}
           onImportSuccess={(newRecords) => setRecords(newRecords)}
+          googleAccessToken={googleAccessToken}
         />
 
         {/* Share Website Modal */}
@@ -311,6 +362,7 @@ export default function App() {
         activeShiftFilter={activeShiftFilter}
         isOpen={isChatOpen}
         onClose={() => setIsChatOpen(false)}
+        googleAccessToken={googleAccessToken}
       />
 
       {/* Upload Spreadsheet Modal */}
@@ -318,6 +370,7 @@ export default function App() {
         isOpen={isUploadModalOpen}
         onClose={() => setIsUploadModalOpen(false)}
         onImportSuccess={(newRecords) => setRecords(newRecords)}
+        googleAccessToken={googleAccessToken}
       />
 
       {/* Share Website Modal (Root level, overflow-safe) */}

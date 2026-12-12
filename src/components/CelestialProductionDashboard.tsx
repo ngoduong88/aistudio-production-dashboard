@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import {
   ProductionRecord,
   ProductionKPIs,
@@ -38,7 +38,12 @@ import {
   FolderKanban,
   CheckSquare,
   Image,
-  LifeBuoy
+  LifeBuoy,
+  PanelLeftClose,
+  PanelLeftOpen,
+  X,
+  AlertTriangle,
+  ClipboardList
 } from 'lucide-react';
 
 import { CelestialWidgetsPage } from './celestial/CelestialWidgetsPage';
@@ -51,7 +56,44 @@ import { CelestialTicketsPage } from './celestial/CelestialTicketsPage';
 import { CelestialEmployeePage } from './celestial/CelestialEmployeePage';
 import { CelestialDocumentationPage } from './celestial/CelestialDocumentationPage';
 import { CelestialTablesPage } from './celestial/CelestialTablesPage';
-import { CelestialSmartFactoryDashboard } from './celestial/CelestialSmartFactoryDashboard';
+import { CelestialSmartFactoryDashboard, SyncStatus } from './celestial/CelestialSmartFactoryDashboard';
+import { CelestialAdminPage } from './celestial/CelestialAdminPage';
+import { LiveSummarySidebarPanel } from './celestial/LiveSummarySidebarPanel';
+import { useWebhookSummaries } from '../services/webhookSummaryService';
+import {
+  LiveModelYieldData,
+  ModelSheetMapping,
+  SheetsApiError,
+  SpreadsheetLinkConfig,
+  SpreadsheetMetadata,
+  extractSpreadsheetId,
+  loadSpreadsheetConfig,
+  parseSheetInteger,
+  parseSheetPercent,
+  saveSpreadsheetConfig,
+  syncModelsFromWorkbook,
+} from '../services/googleSheetsService';
+
+import type { User as FirebaseUser } from 'firebase/auth';
+
+const ADMIN_EMAIL = 'duongnv2@fih-foxconn.com';
+
+function buildLockedModels(mappings: ModelSheetMapping[], errorMessage?: string): LiveModelYieldData[] {
+  return mappings.map((m) => ({
+    ...m,
+    dailyYield: null,
+    cosmeticYield: null,
+    functionYield: null,
+    yieldCUM: null,
+    inputQty: null,
+    plusUnits: null,
+    minusUnits: null,
+    wipUnits: null,
+    rawCells: {},
+    status: 'Locked',
+    errorMessage,
+  }));
+}
 
 export type CelestialPage =
   | 'dashboard'
@@ -64,7 +106,8 @@ export type CelestialPage =
   | 'gallery'
   | 'tickets'
   | 'employee'
-  | 'docs';
+  | 'docs'
+  | 'admin';
 
 interface CelestialProductionDashboardProps {
   records: ProductionRecord[];
@@ -78,6 +121,11 @@ interface CelestialProductionDashboardProps {
   onSignOut: () => void;
   onChangeTemplate: (t: DashboardTemplate) => void;
   onUpdateRecords?: (records: ProductionRecord[]) => void;
+  googleUser?: FirebaseUser | null;
+  googleAccessToken?: string | null;
+  onGoogleSignIn?: (
+    forceAccountSelect?: boolean
+  ) => Promise<{ user: FirebaseUser; accessToken: string } | null>;
 }
 
 export const CelestialProductionDashboard: React.FC<CelestialProductionDashboardProps> = ({
@@ -88,13 +136,15 @@ export const CelestialProductionDashboard: React.FC<CelestialProductionDashboard
   onOpenShare,
   onExportExcel,
   onExportCsv,
-  authenticatedUser,
   onSignOut,
   onChangeTemplate,
   onUpdateRecords,
+  googleUser = null,
+  googleAccessToken = null,
+  onGoogleSignIn,
 }) => {
   const [currentPage, setCurrentPage] = useState<CelestialPage>('dashboard');
-  const [activeNavTab, setActiveNavTab] = useState<'calendar' | 'statistic' | 'employee' | 'help'>('statistic');
+  const [activeNavTab, setActiveNavTab] = useState<'calendar' | 'statistic' | 'employee' | 'help' | 'admin'>('statistic');
   const [sidebarSearch, setSidebarSearch] = useState('');
   const [ecomRange, setEcomRange] = useState<'day' | 'week' | 'month'>('month');
   const [salesRange, setSalesRange] = useState<'month' | 'shift'>('month');
@@ -103,6 +153,285 @@ export const CelestialProductionDashboard: React.FC<CelestialProductionDashboard
   const [selectedLineDetail, setSelectedLineDetail] = useState<string | null>(null);
   const [showExportMenu, setShowExportMenu] = useState(false);
   const [showTemplateMenu, setShowTemplateMenu] = useState(false);
+  const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    const saved = localStorage.getItem('fih_sidebar_open');
+    return saved === null ? true : saved === 'true';
+  });
+  const [isDashMenuExpanded, setIsDashMenuExpanded] = useState(true);
+
+  const {
+    summaries: webhookSummaries,
+    latestLineDown,
+    latestMil,
+    latestSummary,
+    wsStatus,
+    lastArrivedId,
+    unreadCount,
+    markRead,
+    triggerTestWebhook,
+    clearSummaries,
+  } = useWebhookSummaries();
+
+  const toggleSidebar = useCallback(() => {
+    setIsSidebarOpen((prev) => {
+      const next = !prev;
+      if (typeof window !== 'undefined') {
+        localStorage.setItem('fih_sidebar_open', String(next));
+      }
+      if (next) {
+        markRead();
+      }
+      return next;
+    });
+  }, [markRead]);
+
+  useEffect(() => {
+    if (isSidebarOpen && unreadCount > 0) {
+      markRead();
+    }
+  }, [isSidebarOpen, unreadCount, markRead]);
+
+  // Derive identity & Admin access strictly from the live Google Sign-In account
+  const signedInGoogleEmail = googleUser?.email?.trim().toLowerCase() || '';
+  const isAdminUser = signedInGoogleEmail === ADMIN_EMAIL;
+  const displayUserName = googleUser?.displayName || googleUser?.email || 'Not Signed In';
+  const displayUserEmail = googleUser?.email || 'Sign in with Google';
+  const userInitials = useMemo(() => {
+    const src = (googleUser?.displayName || googleUser?.email || 'G').trim();
+    const parts = src.split(/[\s@._-]+/).filter(Boolean);
+    if (parts.length >= 2) {
+      return (parts[0][0] + parts[1][0]).toUpperCase();
+    }
+    return src.slice(0, 2).toUpperCase();
+  }, [googleUser]);
+
+  // If user switches to a non-admin Google account while viewing Admin, redirect cleanly
+  useEffect(() => {
+    if (currentPage === 'admin' && !isAdminUser) {
+      setCurrentPage('dashboard');
+      setActiveNavTab('statistic');
+    }
+  }, [currentPage, isAdminUser]);
+
+  // Shared Google Sheets config & live sync state
+  const [sheetConfig, setSheetConfig] = useState<SpreadsheetLinkConfig>(() => loadSpreadsheetConfig());
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>(
+    googleAccessToken ? 'needs_sheet_links' : 'needs_google_auth'
+  );
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [syncLatencyMs, setSyncLatencyMs] = useState<number | null>(null);
+  const [workbookMeta, setWorkbookMeta] = useState<{
+    p26?: SpreadsheetMetadata;
+    p27?: SpreadsheetMetadata;
+  }>({});
+  const [liveModels, setLiveModels] = useState<LiveModelYieldData[]>(() =>
+    buildLockedModels(loadSpreadsheetConfig().mappings)
+  );
+
+  const p26Id = useMemo(
+    () => extractSpreadsheetId(sheetConfig.p26SpreadsheetUrl),
+    [sheetConfig.p26SpreadsheetUrl]
+  );
+  const p27Id = useMemo(
+    () => extractSpreadsheetId(sheetConfig.p27SpreadsheetUrl),
+    [sheetConfig.p27SpreadsheetUrl]
+  );
+
+  const performLiveSync = useCallback(async () => {
+    if (!googleAccessToken) {
+      setLiveModels(buildLockedModels(sheetConfig.mappings, 'Google Sign-In required'));
+      setWorkbookMeta({});
+      setSyncStatus('needs_google_auth');
+      setSyncError(null);
+      return;
+    }
+
+    if (!p26Id && !p27Id) {
+      setLiveModels(buildLockedModels(sheetConfig.mappings, 'Spreadsheet URL not configured'));
+      setWorkbookMeta({});
+      setSyncStatus('needs_sheet_links');
+      setSyncError(null);
+      return;
+    }
+
+    setSyncStatus('syncing');
+    setSyncError(null);
+
+    const nextModels: LiveModelYieldData[] = buildLockedModels(sheetConfig.mappings);
+    const nextMeta: { p26?: SpreadsheetMetadata; p27?: SpreadsheetMetadata } = {};
+    let anySuccess = false;
+    let accessDeniedError: string | null = null;
+    let unauthorizedError: string | null = null;
+    let otherError: string | null = null;
+
+    let maxLatencyMs = 0;
+
+    const syncProject = async (project: 'P26' | 'P27', spreadsheetId: string | null) => {
+      const projectMappings = sheetConfig.mappings.filter((m) => m.project === project);
+      if (!spreadsheetId) {
+        projectMappings.forEach((m) => {
+          const idx = nextModels.findIndex((item) => item.model === m.model);
+          if (idx >= 0) {
+            nextModels[idx] = {
+              ...nextModels[idx],
+              status: 'Locked',
+              errorMessage: `${project} Google Sheet link not set`,
+            };
+          }
+        });
+        return;
+      }
+
+      try {
+        const result = await syncModelsFromWorkbook(spreadsheetId, projectMappings, googleAccessToken);
+        maxLatencyMs = Math.max(maxLatencyMs, result.syncLatencyMs);
+        if (project === 'P26') {
+          nextMeta.p26 = {
+            spreadsheetId: result.spreadsheetId,
+            title: result.spreadsheetTitle,
+            sheetTitles: result.availableTabs,
+          };
+        } else {
+          nextMeta.p27 = {
+            spreadsheetId: result.spreadsheetId,
+            title: result.spreadsheetTitle,
+            sheetTitles: result.availableTabs,
+          };
+        }
+
+        anySuccess = true;
+
+        for (const m of projectMappings) {
+          const getRaw = (cellRef?: string) => {
+            if (!cellRef || !cellRef.trim()) return '';
+            return result.cellValues[`${m.model}:${cellRef.trim().toUpperCase()}`] || '';
+          };
+
+          const rawDaily = getRaw(m.dailyYieldCell);
+          const rawCos = getRaw(m.cosmeticCell);
+          const rawFunc = getRaw(m.functionCell);
+          const rawCum = getRaw(m.cumYieldCell);
+          const rawInput = getRaw(m.inputCell);
+          const rawPlus = getRaw(m.plusCell);
+          const rawMinus = getRaw(m.minusCell);
+          const rawWip = getRaw(m.wipCell);
+
+          const dailyYield = parseSheetPercent(rawDaily);
+          const cosmeticYield = parseSheetPercent(rawCos);
+          const functionYield = parseSheetPercent(rawFunc);
+          const yieldCUM = parseSheetPercent(rawCum);
+          const inputQty = parseSheetInteger(rawInput);
+          const plusUnits = parseSheetInteger(rawPlus);
+          const minusUnits = parseSheetInteger(rawMinus);
+          const wipUnits = parseSheetInteger(rawWip);
+
+          let status: LiveModelYieldData['status'] = 'Optimal';
+          if (dailyYield === null) {
+            status = 'Warning';
+          } else if (dailyYield < m.targetYield - 1.0) {
+            status = 'Alert';
+          } else if (dailyYield < m.targetYield) {
+            status = 'Warning';
+          }
+
+          const rawCells: Record<string, string> = {};
+          if (m.dailyYieldCell) rawCells[m.dailyYieldCell.toUpperCase()] = rawDaily;
+          if (m.cosmeticCell) rawCells[m.cosmeticCell.toUpperCase()] = rawCos;
+          if (m.functionCell) rawCells[m.functionCell.toUpperCase()] = rawFunc;
+          if (m.cumYieldCell) rawCells[m.cumYieldCell.toUpperCase()] = rawCum;
+          if (m.inputCell) rawCells[m.inputCell.toUpperCase()] = rawInput;
+          if (m.plusCell) rawCells[m.plusCell.toUpperCase()] = rawPlus;
+          if (m.minusCell) rawCells[m.minusCell.toUpperCase()] = rawMinus;
+          if (m.wipCell) rawCells[m.wipCell.toUpperCase()] = rawWip;
+
+          const idx = nextModels.findIndex((item) => item.model === m.model);
+          if (idx >= 0) {
+            nextModels[idx] = {
+              ...m,
+              dailyYield,
+              cosmeticYield,
+              functionYield,
+              yieldCUM,
+              inputQty,
+              plusUnits,
+              minusUnits,
+              wipUnits,
+              rawCells,
+              status,
+            };
+          }
+        }
+      } catch (err: any) {
+        const msg = err?.message || `Failed to sync ${project} workbook.`;
+        if (err instanceof SheetsApiError) {
+          if (err.code === 'UNAUTHORIZED') {
+            unauthorizedError = msg;
+          } else if (err.code === 'FORBIDDEN') {
+            accessDeniedError = msg;
+          } else {
+            otherError = msg;
+          }
+        } else {
+          otherError = msg;
+        }
+
+        projectMappings.forEach((m) => {
+          const idx = nextModels.findIndex((item) => item.model === m.model);
+          if (idx >= 0) {
+            nextModels[idx] = {
+              ...nextModels[idx],
+              status: 'Locked',
+              errorMessage: msg,
+            };
+          }
+        });
+      }
+    };
+
+    await Promise.all([syncProject('P26', p26Id), syncProject('P27', p27Id)]);
+
+    setWorkbookMeta(nextMeta);
+    setLiveModels(nextModels);
+
+    if (unauthorizedError) {
+      setSyncStatus('needs_google_auth');
+      setSyncError(unauthorizedError);
+      return;
+    }
+
+    if (accessDeniedError && !anySuccess) {
+      setSyncStatus('access_denied');
+      setSyncError(accessDeniedError);
+      return;
+    }
+
+    if (otherError && !anySuccess) {
+      setSyncStatus('error');
+      setSyncError(otherError);
+      return;
+    }
+
+    if (accessDeniedError || otherError) {
+      setSyncError(accessDeniedError || otherError);
+    }
+
+    if (anySuccess) {
+      setSyncStatus('synced');
+      setSyncLatencyMs(maxLatencyMs);
+      setLastSyncedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
+    }
+  }, [googleAccessToken, p26Id, p27Id, sheetConfig.mappings]);
+
+  useEffect(() => {
+    void performLiveSync();
+  }, [performLiveSync]);
+
+  const handleSaveSheetConfig = (nextConfig: SpreadsheetLinkConfig) => {
+    saveSpreadsheetConfig(nextConfig);
+    setSheetConfig(nextConfig);
+  };
 
   // Compute live data mapped to template sections
   const linesSummary = useMemo(() => {
@@ -166,15 +495,33 @@ export const CelestialProductionDashboard: React.FC<CelestialProductionDashboard
     <div className="min-h-screen bg-[#13151b] text-slate-200 font-sans selection:bg-[#e11d48] selection:text-white flex flex-col antialiased">
       {/* 1. TOP NAVIGATION BAR */}
       <header className="h-16 bg-[#181a22] border-b border-[#242735] px-4 sm:px-6 flex items-center justify-between z-30 sticky top-0 shadow-md">
-        {/* Left: Brand & Mobile Sidebar Toggle */}
-        <div className="flex items-center gap-6">
+        {/* Left: Sidebar Show/Hide Toggle + Brand */}
+        <div className="flex items-center gap-4">
+          <button
+            type="button"
+            onClick={toggleSidebar}
+            className="relative p-2 rounded-lg bg-[#20232e] hover:bg-[#2a2e3d] border border-[#2e3242] text-slate-300 hover:text-white transition-colors cursor-pointer"
+            title={isSidebarOpen ? 'Hide Left Panel' : 'Show Left Panel & Summaries'}
+          >
+            {isSidebarOpen ? (
+              <PanelLeftClose className="w-4 h-4" />
+            ) : (
+              <PanelLeftOpen className="w-4 h-4" />
+            )}
+            {!isSidebarOpen && unreadCount > 0 && (
+              <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-rose-500 text-[9px] font-bold text-white flex items-center justify-center animate-bounce">
+                {unreadCount}
+              </span>
+            )}
+          </button>
+
           <div className="flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-full bg-gradient-to-tr from-[#e11d48] to-[#f43f5e] flex items-center justify-center text-white shadow-md shadow-[#e11d48]/30">
               <Sparkles className="w-4 h-4 fill-white" />
             </div>
             <span className="text-lg font-bold tracking-tight text-white flex items-center gap-1.5">
-              <span>Celestial</span>
-              <span className="text-[10px] uppercase font-mono tracking-wider text-slate-400 font-normal">FIH Ops</span>
+              <span>FIH</span>
+              <span className="text-[10px] uppercase font-mono tracking-wider text-slate-400 font-normal">Fushan</span>
             </span>
           </div>
 
@@ -228,6 +575,21 @@ export const CelestialProductionDashboard: React.FC<CelestialProductionDashboard
                 <span className="absolute bottom-0 left-0 right-0 h-0.5 bg-[#e11d48]" />
               )}
             </button>
+            {isAdminUser && (
+              <button
+                type="button"
+                onClick={() => { setActiveNavTab('admin'); setCurrentPage('admin'); }}
+                className={`hover:text-white transition-colors cursor-pointer pb-5 pt-5 relative flex items-center gap-1.5 ${
+                  activeNavTab === 'admin' ? 'text-white font-bold' : ''
+                }`}
+              >
+                <Sliders className="w-3.5 h-3.5 text-rose-400" />
+                <span>Admin</span>
+                {activeNavTab === 'admin' && (
+                  <span className="absolute bottom-0 left-0 right-0 h-0.5 bg-[#e11d48]" />
+                )}
+              </button>
+            )}
           </nav>
         </div>
 
@@ -246,12 +608,35 @@ export const CelestialProductionDashboard: React.FC<CelestialProductionDashboard
             </span>
           </button>
 
+          {/* Google Sheets OAuth Quick Status / Switcher */}
+          {onGoogleSignIn && (
+            <button
+              type="button"
+              onClick={() => void onGoogleSignIn(Boolean(googleAccessToken))}
+              className={`hidden md:flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold rounded-lg border transition-colors cursor-pointer ${
+                googleAccessToken
+                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/20'
+                  : 'bg-amber-500/10 border-amber-500/30 text-amber-300 hover:bg-amber-500/20'
+              }`}
+              title={
+                googleAccessToken
+                  ? `Connected to Google Sheets as ${googleUser?.email || 'Google Account'} (Click to switch account)`
+                  : `Authorize Google Sheets API as ${googleUser?.email || 'Google Account'}`
+              }
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              <span className="max-w-[140px] truncate">
+                {googleAccessToken ? googleUser?.email || 'Sheets Connected' : 'Connect Google Sheets'}
+              </span>
+            </button>
+          )}
+
           {/* Bell Icon with Red Badge */}
           <button
             type="button"
-            onClick={() => alert('No active alarm. All 5 Foxconn SMT & Assembly lines operating within normal Cpk tolerance.')}
+            onClick={() => setCurrentPage('tickets')}
             className="relative p-2 text-slate-400 hover:text-white hover:bg-[#20232e] rounded-lg transition-colors cursor-pointer"
-            title="Line Alarms"
+            title="Line Alarms & Trouble Tickets"
           >
             <Bell className="w-4 h-4 text-rose-400" />
             <span className="absolute -top-0.5 -right-0.5 w-4 h-4 rounded-full bg-[#e11d48] text-[9px] font-bold text-white flex items-center justify-center">
@@ -279,7 +664,7 @@ export const CelestialProductionDashboard: React.FC<CelestialProductionDashboard
                   className="w-full text-left px-3 py-2 text-white bg-blue-600/20 font-semibold flex items-center gap-2"
                 >
                   <CheckCircle2 className="w-3.5 h-3.5 text-blue-400" />
-                  <span>Celestial Dark (Current)</span>
+                  <span>Dark (Current)</span>
                 </button>
                 <button
                   type="button"
@@ -320,16 +705,27 @@ export const CelestialProductionDashboard: React.FC<CelestialProductionDashboard
             <span className="hidden md:inline">Share</span>
           </button>
 
-          {/* User Profile Pill */}
+          {/* User Profile Pill (Strictly from Signed-In Google Account) */}
           <div className="flex items-center gap-2 pl-2 border-l border-[#242735]">
-            <div className="w-7 h-7 rounded-full bg-slate-700 border border-slate-600 flex items-center justify-center text-xs font-bold text-white uppercase">
-              {authenticatedUser ? authenticatedUser[0] : 'K'}
-            </div>
+            {googleUser?.photoURL ? (
+              <img
+                src={googleUser.photoURL}
+                alt={displayUserName}
+                referrerPolicy="no-referrer"
+                className="w-7 h-7 rounded-full border border-slate-600 object-cover"
+              />
+            ) : (
+              <div className="w-7 h-7 rounded-full bg-slate-700 border border-slate-600 flex items-center justify-center text-xs font-bold text-white uppercase">
+                {userInitials}
+              </div>
+            )}
             <div className="hidden xl:flex flex-col text-left">
-              <span className="text-xs font-semibold text-white leading-tight">
-                {authenticatedUser || 'Kenneth Osborne'}
+              <span className="text-xs font-semibold text-white leading-tight max-w-[180px] truncate">
+                {displayUserEmail}
               </span>
-              <span className="text-[10px] text-slate-400">FIH Factory Admin</span>
+              <span className="text-[10px] text-slate-400">
+                {isAdminUser ? 'Admin · Sheets Owner' : 'Google Account Viewer'}
+              </span>
             </div>
             <button
               type="button"
@@ -343,262 +739,276 @@ export const CelestialProductionDashboard: React.FC<CelestialProductionDashboard
         </div>
       </header>
 
-      {/* 2. BODY LAYOUT: LEFT SIDEBAR + MAIN CONTENT */}
-      <div className="flex-1 flex overflow-hidden">
-        {/* LEFT SIDEBAR (Dark Slate Navigation matching template capture) */}
-        <aside className="w-64 bg-[#181a22] border-r border-[#242735] hidden md:flex flex-col shrink-0 overflow-y-auto">
-          {/* User Status Card */}
-          <div className="p-4 border-b border-[#242735]">
-            <div className="flex items-center gap-3">
-              <div className="relative">
-                <div className="w-10 h-10 rounded-full bg-gradient-to-tr from-slate-600 to-slate-800 border-2 border-[#242735] flex items-center justify-center text-sm font-bold text-white shadow-inner">
-                  KO
+      {/* 2. BODY LAYOUT: COLLAPSIBLE LEFT SIDEBAR + MAIN CONTENT */}
+      <div className="flex-1 flex overflow-hidden relative">
+        {/* Mobile backdrop when sidebar is open */}
+        {isSidebarOpen && (
+          <div
+            className="fixed inset-0 bg-black/50 z-20 md:hidden"
+            onClick={toggleSidebar}
+          />
+        )}
+
+        {/* COLLAPSIBLE LEFT SIDEBAR (Navigation + Live Apps Script Summaries) */}
+        {isSidebarOpen && (
+          <aside className="fixed md:static inset-y-16 left-0 z-20 w-80 bg-[#181a22] border-r border-[#242735] flex flex-col shrink-0 overflow-y-auto shadow-2xl md:shadow-none">
+            {/* User Status Card (Strictly from Signed-In Google Account) */}
+            <div className="p-3.5 border-b border-[#242735]">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="relative shrink-0">
+                    {googleUser?.photoURL ? (
+                      <img
+                        src={googleUser.photoURL}
+                        alt={displayUserName}
+                        referrerPolicy="no-referrer"
+                        className="w-9 h-9 rounded-full border-2 border-[#242735] object-cover shadow-inner"
+                      />
+                    ) : (
+                      <div className="w-9 h-9 rounded-full bg-gradient-to-tr from-slate-600 to-slate-800 border-2 border-[#242735] flex items-center justify-center text-xs font-bold text-white shadow-inner">
+                        {userInitials}
+                      </div>
+                    )}
+                    <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-500 ring-2 ring-[#181a22]" />
+                  </div>
+                  <div className="overflow-hidden">
+                    <h4 className="text-xs font-bold text-white truncate" title={displayUserEmail}>
+                      {displayUserEmail}
+                    </h4>
+                    <p className="text-[10px] text-slate-400 truncate">
+                      {googleUser?.displayName || (isAdminUser ? 'Admin Account' : 'Signed in via Google')}
+                    </p>
+                  </div>
                 </div>
-                <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-500 ring-2 ring-[#181a22]" />
+                <button
+                  type="button"
+                  onClick={toggleSidebar}
+                  className="md:hidden p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-[#242735]"
+                  title="Close Sidebar"
+                >
+                  <X className="w-4 h-4" />
+                </button>
               </div>
-              <div className="overflow-hidden">
-                <h4 className="text-xs font-bold text-white truncate">
-                  {authenticatedUser || 'Kenneth Osborne'}
-                </h4>
-                <p className="text-[10px] text-slate-400">Welcome</p>
+
+              {/* Search Box */}
+              <div className="mt-2.5 relative">
+                <input
+                  type="text"
+                  value={sidebarSearch}
+                  onChange={(e) => setSidebarSearch(e.target.value)}
+                  placeholder="Type to search..."
+                  className="w-full bg-[#13151b] border border-[#242735] rounded-md px-2.5 py-1.5 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-blue-500 pr-7"
+                />
+                <Search className="w-3.5 h-3.5 text-slate-500 absolute right-2.5 top-2 pointer-events-none" />
               </div>
             </div>
 
-            {/* Search Box */}
-            <div className="mt-3 relative">
-              <input
-                type="text"
-                value={sidebarSearch}
-                onChange={(e) => setSidebarSearch(e.target.value)}
-                placeholder="Type to search..."
-                className="w-full bg-[#13151b] border border-[#242735] rounded-md px-2.5 py-1.5 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-blue-500 pr-7"
+            {/* Menu + Live Summary Feed */}
+            <div className="p-3 space-y-4 text-xs text-slate-400">
+              {/* Collapsible Compact Dash Menu */}
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setIsDashMenuExpanded((v) => !v)}
+                  className="w-full flex items-center justify-between px-1 mb-1.5 text-[10px] uppercase font-bold tracking-wider text-slate-400 hover:text-white cursor-pointer"
+                >
+                  <span>Dash menu</span>
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 transition-transform ${
+                      isDashMenuExpanded ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+
+                {isDashMenuExpanded && (
+                  <div className="grid grid-cols-2 gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setCurrentPage('dashboard')}
+                      className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg font-semibold cursor-pointer transition-colors ${
+                        currentPage === 'dashboard'
+                          ? 'bg-[#242838] text-white shadow-xs'
+                          : 'hover:bg-[#1f222e] text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      <LayoutDashboard className={`w-3.5 h-3.5 shrink-0 ${currentPage === 'dashboard' ? 'text-blue-400' : 'text-slate-400'}`} />
+                      <span className="truncate text-[11px]">Dashboard</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setCurrentPage('widgets')}
+                      className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg font-semibold cursor-pointer transition-colors ${
+                        currentPage === 'widgets'
+                          ? 'bg-[#242838] text-white shadow-xs'
+                          : 'hover:bg-[#1f222e] text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      <Cpu className={`w-3.5 h-3.5 shrink-0 ${currentPage === 'widgets' ? 'text-blue-400' : 'text-slate-400'}`} />
+                      <span className="truncate text-[11px]">Widgets</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setCurrentPage('smt_lines')}
+                      className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg font-semibold cursor-pointer transition-colors ${
+                        currentPage === 'smt_lines'
+                          ? 'bg-[#242838] text-white shadow-xs'
+                          : 'hover:bg-[#1f222e] text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      <Box className={`w-3.5 h-3.5 shrink-0 ${currentPage === 'smt_lines' ? 'text-blue-400' : 'text-slate-400'}`} />
+                      <span className="truncate text-[11px]">SMT Lines</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setCurrentPage('charts')}
+                      className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg font-semibold cursor-pointer transition-colors ${
+                        currentPage === 'charts'
+                          ? 'bg-[#242838] text-white shadow-xs'
+                          : 'hover:bg-[#1f222e] text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      <BarChart3 className={`w-3.5 h-3.5 shrink-0 ${currentPage === 'charts' ? 'text-blue-400' : 'text-slate-400'}`} />
+                      <span className="truncate text-[11px]">Charts & OEE</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setCurrentPage('tables')}
+                      className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg font-semibold cursor-pointer transition-colors ${
+                        currentPage === 'tables'
+                          ? 'bg-[#242838] text-white shadow-xs'
+                          : 'hover:bg-[#1f222e] text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      <FileSpreadsheet className={`w-3.5 h-3.5 shrink-0 ${currentPage === 'tables' ? 'text-blue-400' : 'text-slate-400'}`} />
+                      <span className="truncate text-[11px]">Sheet Grid</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setCurrentPage('calendar')}
+                      className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg font-semibold cursor-pointer transition-colors ${
+                        currentPage === 'calendar'
+                          ? 'bg-[#242838] text-white shadow-xs'
+                          : 'hover:bg-[#1f222e] text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      <Calendar className={`w-3.5 h-3.5 shrink-0 ${currentPage === 'calendar' ? 'text-blue-400' : 'text-slate-400'}`} />
+                      <span className="truncate text-[11px]">Calendar</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setCurrentPage('kanban')}
+                      className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg font-semibold cursor-pointer transition-colors ${
+                        currentPage === 'kanban'
+                          ? 'bg-[#242838] text-white shadow-xs'
+                          : 'hover:bg-[#1f222e] text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      <FolderKanban className={`w-3.5 h-3.5 shrink-0 ${currentPage === 'kanban' ? 'text-blue-400' : 'text-slate-400'}`} />
+                      <span className="truncate text-[11px]">Kanban</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setCurrentPage('tickets')}
+                      className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg font-semibold cursor-pointer transition-colors ${
+                        currentPage === 'tickets'
+                          ? 'bg-[#242838] text-white shadow-xs'
+                          : 'hover:bg-[#1f222e] text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      <CheckSquare className={`w-3.5 h-3.5 shrink-0 ${currentPage === 'tickets' ? 'text-blue-400' : 'text-slate-400'}`} />
+                      <span className="truncate text-[11px]">Tickets</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={onOpenChat}
+                      className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg font-semibold hover:bg-[#1f222e] hover:text-white transition-colors cursor-pointer"
+                    >
+                      <Sparkles className="w-3.5 h-3.5 shrink-0 text-purple-400" />
+                      <span className="truncate text-[11px]">AI Copilot</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => { setActiveNavTab('help'); setCurrentPage('docs'); }}
+                      className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg font-semibold cursor-pointer transition-colors ${
+                        currentPage === 'docs'
+                          ? 'bg-[#242838] text-white shadow-xs'
+                          : 'hover:bg-[#1f222e] text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      <FileText className={`w-3.5 h-3.5 shrink-0 ${currentPage === 'docs' ? 'text-blue-400' : 'text-slate-400'}`} />
+                      <span className="truncate text-[11px]">Docs</span>
+                    </button>
+
+                    {isAdminUser && (
+                      <button
+                        type="button"
+                        onClick={() => { setActiveNavTab('admin'); setCurrentPage('admin'); }}
+                        className={`col-span-2 flex items-center justify-between px-2.5 py-1.5 rounded-lg font-semibold cursor-pointer transition-colors ${
+                          currentPage === 'admin'
+                            ? 'bg-[#242838] text-white shadow-xs'
+                            : 'hover:bg-[#1f222e] text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2">
+                          <Sliders className="w-3.5 h-3.5 text-rose-400" />
+                          <span className="text-[11px]">Admin · Sheets & Webhook</span>
+                        </div>
+                        <span className="px-1.5 py-0.5 text-[8px] font-bold rounded-sm bg-rose-500/20 text-rose-300 border border-rose-500/30 uppercase">
+                          Admin
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* LIVE APPS SCRIPT SUMMARY FRAME (Line Down + MIL) */}
+              <LiveSummarySidebarPanel
+                summaries={webhookSummaries}
+                latestLineDown={latestLineDown}
+                latestMil={latestMil}
+                wsStatus={wsStatus}
+                lastArrivedId={lastArrivedId}
+                isAdminUser={isAdminUser}
+                onOpenAdminWebhook={() => {
+                  setActiveNavTab('admin');
+                  setCurrentPage('admin');
+                }}
+                onAskCopilot={onOpenChat}
               />
-              <Search className="w-3.5 h-3.5 text-slate-500 absolute right-2.5 top-2.5 pointer-events-none" />
-            </div>
-          </div>
 
-          {/* Menu Sections */}
-          <div className="p-3 space-y-6 text-xs text-slate-400">
-            <div>
-              <p className="text-[10px] uppercase font-bold tracking-wider text-slate-500 px-3 mb-2">
-                Dash menu
-              </p>
-              <div className="space-y-0.5">
-                {/* 1. Dashboard (Main) */}
-                <button
-                  type="button"
-                  onClick={() => setCurrentPage('dashboard')}
-                  className={`w-full flex items-center justify-between px-3 py-2 rounded-lg font-semibold cursor-pointer transition-colors ${
-                    currentPage === 'dashboard'
-                      ? 'bg-[#242838] text-white shadow-xs'
-                      : 'hover:bg-[#1f222e] text-slate-400 hover:text-white'
-                  }`}
-                >
-                  <div className="flex items-center gap-2.5">
-                    <LayoutDashboard className={`w-4 h-4 ${currentPage === 'dashboard' ? 'text-blue-400' : 'text-slate-400'}`} />
-                    <span>Dashboard</span>
+              {/* Category Section at bottom */}
+              <div className="pt-2 border-t border-[#242735]">
+                <p className="text-[10px] uppercase font-bold tracking-wider text-slate-500 px-1 mb-2">
+                  Category
+                </p>
+                <div className="space-y-1.5 px-1 text-[11px]">
+                  <div className="flex items-center gap-2 text-slate-400">
+                    <span className="w-2 h-2 rounded-xs bg-[#e11d48]" />
+                    <span>#SMT_SurfaceMount</span>
                   </div>
-                  <span className="px-1.5 py-0.5 text-[9px] font-bold rounded-sm bg-[#e11d48] text-white uppercase tracking-wider">
-                    New
-                  </span>
-                </button>
-
-                {/* 2. Widgets */}
-                <button
-                  type="button"
-                  onClick={() => setCurrentPage('widgets')}
-                  className={`w-full flex items-center justify-between px-3 py-2 rounded-lg font-semibold cursor-pointer transition-colors ${
-                    currentPage === 'widgets'
-                      ? 'bg-[#242838] text-white shadow-xs'
-                      : 'hover:bg-[#1f222e] text-slate-400 hover:text-white'
-                  }`}
-                >
-                  <div className="flex items-center gap-2.5">
-                    <Cpu className={`w-4 h-4 ${currentPage === 'widgets' ? 'text-blue-400' : 'text-slate-400'}`} />
-                    <span>Widgets & IoT</span>
+                  <div className="flex items-center gap-2 text-slate-400">
+                    <span className="w-2 h-2 rounded-xs bg-[#10b981]" />
+                    <span>#DIP_Assembly</span>
                   </div>
-                  <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
-                </button>
-
-                {/* 3. SMT Lines */}
-                <button
-                  type="button"
-                  onClick={() => setCurrentPage('smt_lines')}
-                  className={`w-full flex items-center justify-between px-3 py-2 rounded-lg font-semibold cursor-pointer transition-colors ${
-                    currentPage === 'smt_lines'
-                      ? 'bg-[#242838] text-white shadow-xs'
-                      : 'hover:bg-[#1f222e] text-slate-400 hover:text-white'
-                  }`}
-                >
-                  <div className="flex items-center gap-2.5">
-                    <Box className={`w-4 h-4 ${currentPage === 'smt_lines' ? 'text-blue-400' : 'text-slate-400'}`} />
-                    <span>SMT Lines (5)</span>
+                  <div className="flex items-center gap-2 text-slate-400">
+                    <span className="w-2 h-2 rounded-xs bg-[#3b82f6]" />
+                    <span>#Quality_Audit</span>
                   </div>
-                  <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
-                </button>
-
-                {/* 4. Charts & Analytics */}
-                <button
-                  type="button"
-                  onClick={() => setCurrentPage('charts')}
-                  className={`w-full flex items-center justify-between px-3 py-2 rounded-lg font-semibold cursor-pointer transition-colors ${
-                    currentPage === 'charts'
-                      ? 'bg-[#242838] text-white shadow-xs'
-                      : 'hover:bg-[#1f222e] text-slate-400 hover:text-white'
-                  }`}
-                >
-                  <div className="flex items-center gap-2.5">
-                    <BarChart3 className={`w-4 h-4 ${currentPage === 'charts' ? 'text-blue-400' : 'text-slate-400'}`} />
-                    <span>Charts & OEE</span>
-                  </div>
-                  <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
-                </button>
-
-                {/* 5. Spreadsheet View / Tables */}
-                <button
-                  type="button"
-                  onClick={() => setCurrentPage('tables')}
-                  className={`w-full flex items-center justify-between px-3 py-2 rounded-lg font-semibold cursor-pointer transition-colors ${
-                    currentPage === 'tables'
-                      ? 'bg-[#242838] text-white shadow-xs'
-                      : 'hover:bg-[#1f222e] text-slate-400 hover:text-white'
-                  }`}
-                >
-                  <div className="flex items-center gap-2.5">
-                    <FileSpreadsheet className={`w-4 h-4 ${currentPage === 'tables' ? 'text-blue-400' : 'text-slate-400'}`} />
-                    <span>Spreadsheet Grid</span>
-                  </div>
-                  <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
-                </button>
-
-                {/* 6. Calendar Schedule */}
-                <button
-                  type="button"
-                  onClick={() => setCurrentPage('calendar')}
-                  className={`w-full flex items-center justify-between px-3 py-2 rounded-lg font-semibold cursor-pointer transition-colors ${
-                    currentPage === 'calendar'
-                      ? 'bg-[#242838] text-white shadow-xs'
-                      : 'hover:bg-[#1f222e] text-slate-400 hover:text-white'
-                  }`}
-                >
-                  <div className="flex items-center gap-2.5">
-                    <Calendar className={`w-4 h-4 ${currentPage === 'calendar' ? 'text-blue-400' : 'text-slate-400'}`} />
-                    <span>Calendar Schedule</span>
-                  </div>
-                  <span className="px-1.5 py-0.5 text-[9px] font-bold rounded-sm bg-amber-500 text-slate-950 uppercase tracking-wider">
-                    New
-                  </span>
-                </button>
-
-                {/* 7. Kanban Board */}
-                <button
-                  type="button"
-                  onClick={() => setCurrentPage('kanban')}
-                  className={`w-full flex items-center justify-between px-3 py-2 rounded-lg font-semibold cursor-pointer transition-colors ${
-                    currentPage === 'kanban'
-                      ? 'bg-[#242838] text-white shadow-xs'
-                      : 'hover:bg-[#1f222e] text-slate-400 hover:text-white'
-                  }`}
-                >
-                  <div className="flex items-center gap-2.5">
-                    <FolderKanban className={`w-4 h-4 ${currentPage === 'kanban' ? 'text-blue-400' : 'text-slate-400'}`} />
-                    <span>kanban Board</span>
-                  </div>
-                  <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
-                </button>
-
-                {/* 8. Gallery (AOI Defect Inspection) */}
-                <button
-                  type="button"
-                  onClick={() => setCurrentPage('gallery')}
-                  className={`w-full flex items-center justify-between px-3 py-2 rounded-lg font-semibold cursor-pointer transition-colors ${
-                    currentPage === 'gallery'
-                      ? 'bg-[#242838] text-white shadow-xs'
-                      : 'hover:bg-[#1f222e] text-slate-400 hover:text-white'
-                  }`}
-                >
-                  <div className="flex items-center gap-2.5">
-                    <Image className={`w-4 h-4 ${currentPage === 'gallery' ? 'text-blue-400' : 'text-slate-400'}`} />
-                    <span>Gallery (AOI)</span>
-                  </div>
-                  <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
-                </button>
-
-                {/* 9. Tickets */}
-                <button
-                  type="button"
-                  onClick={() => setCurrentPage('tickets')}
-                  className={`w-full flex items-center justify-between px-3 py-2 rounded-lg font-semibold cursor-pointer transition-colors ${
-                    currentPage === 'tickets'
-                      ? 'bg-[#242838] text-white shadow-xs'
-                      : 'hover:bg-[#1f222e] text-slate-400 hover:text-white'
-                  }`}
-                >
-                  <div className="flex items-center gap-2.5">
-                    <CheckSquare className={`w-4 h-4 ${currentPage === 'tickets' ? 'text-blue-400' : 'text-slate-400'}`} />
-                    <span>Trouble Tickets</span>
-                  </div>
-                  <span className="w-4 h-4 rounded-full bg-rose-500 text-[9px] font-bold text-white flex items-center justify-center">
-                    4
-                  </span>
-                </button>
-
-                {/* 10. AI Copilot */}
-                <button
-                  type="button"
-                  onClick={onOpenChat}
-                  className="w-full flex items-center justify-between px-3 py-2 rounded-lg hover:bg-[#1f222e] hover:text-white transition-colors cursor-pointer"
-                >
-                  <div className="flex items-center gap-2.5">
-                    <Sparkles className="w-4 h-4 text-purple-400" />
-                    <span>AI Copilot</span>
-                  </div>
-                  <span className="w-4 h-4 rounded-full bg-blue-500 text-[9px] font-bold text-white flex items-center justify-center">
-                    2
-                  </span>
-                </button>
-
-                {/* 11. Documentation */}
-                <button
-                  type="button"
-                  onClick={() => setCurrentPage('docs')}
-                  className={`w-full flex items-center justify-between px-3 py-2 rounded-lg font-semibold cursor-pointer transition-colors ${
-                    currentPage === 'docs'
-                      ? 'bg-[#242838] text-white shadow-xs'
-                      : 'hover:bg-[#1f222e] text-slate-400 hover:text-white'
-                  }`}
-                >
-                  <div className="flex items-center gap-2.5">
-                    <FileText className={`w-4 h-4 ${currentPage === 'docs' ? 'text-blue-400' : 'text-slate-400'}`} />
-                    <span>Documentation</span>
-                  </div>
-                  <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
-                </button>
-              </div>
-            </div>
-
-            {/* Category Section at bottom */}
-            <div className="pt-2 border-t border-[#242735]">
-              <p className="text-[10px] uppercase font-bold tracking-wider text-slate-500 px-3 mb-2">
-                Category
-              </p>
-              <div className="space-y-2 px-3 text-xs">
-                <div className="flex items-center gap-2 text-slate-400">
-                  <span className="w-2.5 h-2.5 rounded-xs bg-[#e11d48]" />
-                  <span>#SMT_SurfaceMount</span>
-                </div>
-                <div className="flex items-center gap-2 text-slate-400">
-                  <span className="w-2.5 h-2.5 rounded-xs bg-[#10b981]" />
-                  <span>#DIP_Assembly</span>
-                </div>
-                <div className="flex items-center gap-2 text-slate-400">
-                  <span className="w-2.5 h-2.5 rounded-xs bg-[#3b82f6]" />
-                  <span>#Quality_Audit</span>
                 </div>
               </div>
             </div>
-          </div>
-        </aside>
+          </aside>
+        )}
 
         {/* MAIN DASHBOARD CONTENT */}
         <main className="flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8 space-y-6">
@@ -652,6 +1062,26 @@ export const CelestialProductionDashboard: React.FC<CelestialProductionDashboard
 
           {currentPage === 'docs' && <CelestialDocumentationPage />}
 
+          {currentPage === 'admin' && isAdminUser && (
+            <CelestialAdminPage
+              googleUser={googleUser}
+              googleAccessToken={googleAccessToken}
+              onGoogleSignIn={onGoogleSignIn}
+              sheetConfig={sheetConfig}
+              onSaveConfig={handleSaveSheetConfig}
+              onSyncNow={performLiveSync}
+              syncing={syncStatus === 'syncing'}
+              syncError={syncError}
+              lastSyncedAt={lastSyncedAt}
+              syncLatencyMs={syncLatencyMs}
+              workbookMeta={workbookMeta}
+              wsStatus={wsStatus}
+              webhookSummaryCount={webhookSummaries.length}
+              onTriggerTestWebhook={triggerTestWebhook}
+              onClearWebhooks={clearSummaries}
+            />
+          )}
+
           {/* Primary Main Dashboard View */}
           {currentPage === 'dashboard' && (
             <CelestialSmartFactoryDashboard
@@ -659,6 +1089,22 @@ export const CelestialProductionDashboard: React.FC<CelestialProductionDashboard
               kpis={kpis}
               onOpenChat={onOpenChat}
               selectedDateRange={selectedDateRange}
+              googleUser={googleUser}
+              googleAccessToken={googleAccessToken}
+              onGoogleSignIn={onGoogleSignIn}
+              liveModels={liveModels}
+              syncStatus={syncStatus}
+              syncError={syncError}
+              workbookMeta={workbookMeta}
+              lastSyncedAt={lastSyncedAt}
+              syncLatencyMs={syncLatencyMs}
+              hasLinkedSheets={Boolean(p26Id || p27Id)}
+              onSyncNow={performLiveSync}
+              isAdminUser={isAdminUser}
+              onOpenAdminTab={() => {
+                setActiveNavTab('admin');
+                setCurrentPage('admin');
+              }}
             />
           )}
 
@@ -671,12 +1117,45 @@ export const CelestialProductionDashboard: React.FC<CelestialProductionDashboard
             </p>
             <p className="flex items-center gap-1">
               <span>Hand-crafted & made with</span>
-              <span className="text-rose-500">â¤ï¸</span>
+              <span className="text-rose-500">♥</span>
               <span>for Smart Factory</span>
             </p>
           </footer>
         </main>
       </div>
+
+      {/* Live Incoming Webhook Push Notification Banner */}
+      {lastArrivedId && latestSummary && latestSummary.id === lastArrivedId && (
+        <div className="fixed bottom-6 left-6 z-40 max-w-sm bg-[#1a1d28] border border-rose-500/60 shadow-2xl shadow-rose-500/20 rounded-xl p-3 flex items-start gap-3 animate-bounce">
+          <div className="w-8 h-8 rounded-lg bg-rose-500/20 border border-rose-500/40 flex items-center justify-center shrink-0">
+            {latestSummary.type === 'line_down' ? (
+              <AlertTriangle className="w-4 h-4 text-rose-400" />
+            ) : (
+              <ClipboardList className="w-4 h-4 text-indigo-400" />
+            )}
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] font-bold uppercase text-rose-300 tracking-wider">
+                Live Webhook Received
+              </span>
+              {!isSidebarOpen && (
+                <button
+                  type="button"
+                  onClick={toggleSidebar}
+                  className="text-[10px] font-bold text-blue-400 hover:text-blue-300 underline cursor-pointer"
+                >
+                  Open Panel
+                </button>
+              )}
+            </div>
+            <p className="text-xs font-semibold text-white truncate">{latestSummary.title}</p>
+            {latestSummary.bodyLines[0] && (
+              <p className="text-[11px] text-slate-400 truncate">{latestSummary.bodyLines[0]}</p>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 };
